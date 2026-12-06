@@ -1,0 +1,197 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { db } from '../db/database.js';
+import {
+  normalizeEmail,
+  optionalAuth,
+  requireAuth,
+  type AuthenticatedRequest,
+} from '../utils/security.js';
+import { computePlayerProfile } from '../utils/tournamentEngine.js';
+
+export const usersRouter = Router();
+
+usersRouter.get('/search', requireAuth, (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (!q) {
+    const rows = db
+      .prepare(
+        `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location FROM users LIMIT 20`
+      )
+      .all();
+    res.json({ users: rows });
+    return;
+  }
+  const likeQ = `%${q}%`;
+  const emailLike = `%${normalizeEmail(q)}%`;
+  const rows = db
+    .prepare(
+      `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location
+       FROM users WHERE name LIKE ? OR LOWER(email) LIKE ? LIMIT 20`
+    )
+    .all(likeQ, emailLike);
+  res.json({ users: rows });
+});
+
+usersRouter.get('/profile/:playerKey', optionalAuth, (req: AuthenticatedRequest, res) => {
+  const playerKey = decodeURIComponent(String(req.params.playerKey));
+  const data = computePlayerProfile(playerKey);
+  if (!data) {
+    res.status(404).json({ error: 'Player profile not found' });
+    return;
+  }
+  let isFollowing = false;
+  if (req.user && data.profile.userId && req.user.userId !== data.profile.userId) {
+    const row = db
+      .prepare(`SELECT 1 FROM connections WHERE follower_id = ? AND following_id = ?`)
+      .get(req.user.userId, data.profile.userId);
+    isFollowing = Boolean(row);
+  }
+  res.json({ ...data, isFollowing });
+});
+
+const updateProfileSchema = z.object({
+  name: z.string().min(2).max(80).optional(),
+  dob: z.string().min(4).max(20).optional(),
+  avatar_url: z.string().max(500000).optional(),
+  batting_hand: z.enum(['right', 'left']).optional(),
+  bowling_arm: z.enum(['right', 'left']).optional(),
+  bowling_style: z.string().max(50).optional(),
+  playing_role: z.string().max(50).optional(),
+  gender: z.string().max(30).optional(),
+  location: z.string().max(100).optional(),
+  require_team_approval: z.boolean().optional(),
+});
+
+usersRouter.patch('/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  const parsed = updateProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile fields' });
+    return;
+  }
+  const d = parsed.data;
+  const userId = req.user!.userId;
+  const cur = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as any;
+  if (!cur) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE users SET
+      name = ?, dob = ?, avatar_url = ?, batting_hand = ?, bowling_arm = ?, bowling_style = ?,
+      playing_role = ?, gender = ?, location = ?, require_team_approval = ?
+     WHERE id = ?`
+  ).run(
+    d.name ?? cur.name,
+    d.dob ?? cur.dob,
+    d.avatar_url ?? cur.avatar_url,
+    d.batting_hand ?? cur.batting_hand,
+    d.bowling_arm ?? cur.bowling_arm,
+    d.bowling_style ?? cur.bowling_style,
+    d.playing_role ?? cur.playing_role,
+    d.gender ?? cur.gender,
+    d.location ?? cur.location,
+    d.require_team_approval !== undefined ? (d.require_team_approval ? 1 : 0) : cur.require_team_approval,
+    userId
+  );
+
+  // Sync name & cricketing details to active team_members & match_squads
+  db.prepare(
+    `UPDATE team_members SET display_name = ?, batting_hand = ?, bowling_arm = ?, bowling_style = ?, playing_role = ?
+     WHERE user_id = ?`
+  ).run(
+    d.name ?? cur.name,
+    d.batting_hand ?? cur.batting_hand,
+    d.bowling_arm ?? cur.bowling_arm,
+    d.bowling_style ?? cur.bowling_style,
+    d.playing_role ?? cur.playing_role,
+    userId
+  );
+
+  const updated = db
+    .prepare(
+      `SELECT id, email, name, dob, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, gender, location, require_team_approval, created_at FROM users WHERE id = ?`
+    )
+    .get(userId);
+  res.json({ user: updated });
+});
+
+usersRouter.post('/:targetId/follow', requireAuth, (req: AuthenticatedRequest, res) => {
+  const targetId = String(req.params.targetId);
+  const me = req.user!.userId;
+  if (targetId === me) {
+    res.status(400).json({ error: 'Cannot follow yourself' });
+    return;
+  }
+  const target = db.prepare(`SELECT id FROM users WHERE id = ?`).get(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'User not found' });
+    return;
+  }
+  db.prepare(
+    `INSERT OR IGNORE INTO connections (follower_id, following_id, created_at) VALUES (?, ?, ?)`
+  ).run(me, targetId, new Date().toISOString());
+  res.json({ following: true });
+});
+
+usersRouter.delete('/:targetId/follow', requireAuth, (req: AuthenticatedRequest, res) => {
+  const targetId = String(req.params.targetId);
+  db.prepare(`DELETE FROM connections WHERE follower_id = ? AND following_id = ?`).run(
+    req.user!.userId,
+    targetId
+  );
+  res.json({ following: false });
+});
+
+usersRouter.get('/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`)
+    .all(req.user!.userId);
+  res.json({ notifications: rows });
+});
+
+usersRouter.post('/notifications/:id/read', requireAuth, (req: AuthenticatedRequest, res) => {
+  db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(
+    String(req.params.id),
+    req.user!.userId
+  );
+  res.json({ ok: true });
+});
+
+// Delete user profile completely while keeping match scorecards & match squads intact with their username
+usersRouter.delete('/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.userId;
+  const existing = db.prepare(`SELECT id FROM users WHERE id = ?`).get(userId);
+  if (!existing) {
+    res.status(404).json({ error: 'Account not found' });
+    return;
+  }
+
+  db.exec('BEGIN');
+  try {
+    // Unlink creator/host/scorer ownership so historical matches/tournaments remain intact
+    db.prepare(`UPDATE teams SET created_by = NULL WHERE created_by = ?`).run(userId);
+    db.prepare(`UPDATE teams SET captain_key = '' WHERE captain_key = ?`).run(`user:${userId}`);
+    db.prepare(`UPDATE tournaments SET host_id = NULL WHERE host_id = ?`).run(userId);
+    db.prepare(`UPDATE matches SET host_id = NULL WHERE host_id = ?`).run(userId);
+    db.prepare(`UPDATE matches SET scorer_id = NULL WHERE scorer_id = ?`).run(userId);
+
+    // Remove user profile memberships, social connections, likes, notifications, and transfers
+    db.prepare(`DELETE FROM team_members WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM connections WHERE follower_id = ? OR following_id = ?`).run(userId, userId);
+    db.prepare(`DELETE FROM notifications WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM match_likes WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM tournament_likes WHERE user_id = ?`).run(userId);
+    db.prepare(`DELETE FROM scorer_transfers WHERE from_user_id = ? OR to_user_id = ?`).run(userId, userId);
+
+    // Notice: match_squads and balls keep player_key = 'user:<userId>' and display_name
+    // so match scorecards and squads continue displaying the exact same username.
+    db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
+    db.exec('COMMIT');
+    res.json({ deleted: true });
+  } catch (err: any) {
+    db.exec('ROLLBACK');
+    res.status(500).json({ error: err.message || 'Failed to delete profile' });
+  }
+});

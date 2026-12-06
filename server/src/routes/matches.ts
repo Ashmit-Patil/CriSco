@@ -1,0 +1,1013 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import { db } from '../db/database.js';
+import {
+  normalizeEmail,
+  optionalAuth,
+  requireAuth,
+  type AuthenticatedRequest,
+} from '../utils/security.js';
+import {
+  computeNextStrike,
+  formatPlayerLabel,
+  generateBallCommentary,
+  getFullMatchState,
+  type BallRow,
+} from '../utils/cricketEngine.js';
+import { computeTournamentDetails } from '../utils/tournamentEngine.js';
+
+export type MatchBroadcastFn = (matchId: string, payload: any) => void;
+let broadcastMatchUpdate: MatchBroadcastFn = () => {};
+
+export function setMatchBroadcaster(fn: MatchBroadcastFn): void {
+  broadcastMatchUpdate = fn;
+}
+
+export const matchesRouter = Router();
+
+function isScorerOrHost(match: any, userId: string): boolean {
+  return match.host_id === userId || match.scorer_id === userId;
+}
+
+function copyTeamToMatchSquad(matchId: string, teamId: string): void {
+  const members = db.prepare(`SELECT * FROM team_members WHERE team_id = ?`).all(teamId) as any[];
+  const ins = db.prepare(`
+    INSERT OR IGNORE INTO match_squads (id, match_id, team_id, player_key, display_name, is_registered, is_accepted, squad_role, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, entered_as_impact, batting_order)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `);
+  members.forEach((m, idx) => {
+    const pKey = m.user_id ? `user:${m.user_id}` : `member:${m.id}`;
+    const role = idx < 11 ? 'playing_xi' : 'sub';
+    ins.run(
+      `sq_${crypto.randomUUID().slice(0, 10)}`,
+      matchId,
+      teamId,
+      pKey,
+      m.display_name,
+      m.user_id ? 1 : 0,
+      m.status === 'active' ? 1 : 0,
+      role,
+      m.is_captain,
+      m.is_wk,
+      m.batting_hand,
+      m.bowling_arm,
+      m.bowling_style,
+      m.playing_role,
+      idx + 1
+    );
+  });
+}
+
+function replayInningsCrease(matchId: string, inningsNumber: number) {
+  const st = db
+    .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = ?`)
+    .get(matchId, inningsNumber) as any;
+  if (!st) return;
+
+  const balls = db
+    .prepare(`SELECT * FROM balls WHERE match_id = ? AND innings_number = ? ORDER BY seq ASC`)
+    .all(matchId, inningsNumber) as unknown as BallRow[];
+
+  if (balls.length === 0) return;
+
+  const last = balls[balls.length - 1];
+  const legalInLastOver = balls.filter(
+    (b) => b.over_number === last.over_number && b.is_legal === 1
+  ).length;
+  const completedOver = last.is_legal === 1 && legalInLastOver >= 6;
+
+  // Replay strike from last ball
+  const prevLegalCount = legalInLastOver - (last.is_legal === 1 ? 1 : 0);
+  const res = computeNextStrike({
+    strikerKey: last.striker_key,
+    nonStrikerKey: last.non_striker_key,
+    runsScored: last.runs_scored,
+    extraType: last.extra_type,
+    extraRuns: last.extra_runs,
+    halfCriss: Boolean(last.half_criss),
+    isLegal: Boolean(last.is_legal),
+    currentLegalBallsInOver: prevLegalCount,
+    isWicket: Boolean(last.is_wicket),
+    wicketType: last.wicket_type,
+    dismissedKey: last.dismissed_key,
+  });
+
+  db.prepare(
+    `UPDATE match_innings_state SET
+      striker_key = ?, non_striker_key = ?,
+      bowler_key = ?, last_bowler_key = ?,
+      awaiting_next_batter = ?
+     WHERE match_id = ? AND innings_number = ?`
+  ).run(
+    res.nextStriker,
+    res.nextNonStriker,
+    completedOver ? '' : last.bowler_key,
+    completedOver ? last.bowler_key : st.last_bowler_key,
+    res.awaitingNextBatter ? 1 : 0,
+    matchId,
+    inningsNumber
+  );
+}
+
+function finalizeMatchResult(matchId: string) {
+  const full = getFullMatchState(matchId);
+  if (!full || full.innings.length < 2) return;
+
+  const inn1 = full.innings[0];
+  const inn2 = full.innings[1];
+
+  let winnerId = '';
+  let resultText = 'Match Tied';
+  if (inn1.totalRuns > inn2.totalRuns) {
+    winnerId = inn1.battingTeamId;
+    resultText = `${inn1.battingTeamName} won by ${inn1.totalRuns - inn2.totalRuns} runs`;
+  } else if (inn2.totalRuns > inn1.totalRuns) {
+    winnerId = inn2.battingTeamId;
+    const wicketsLeft = Math.max(1, 10 - inn2.wickets);
+    resultText = `${inn2.battingTeamName} won by ${wicketsLeft} wicket${wicketsLeft > 1 ? 's' : ''}`;
+  }
+
+  const momKey = full.mvp[0]?.playerKey || '';
+  const bestBat = [...full.mvp].sort((a, b) => b.runs - a.runs)[0]?.playerKey || momKey;
+  const bestBowl =
+    [...full.mvp].sort((a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded)[0]
+      ?.playerKey || momKey;
+
+  db.prepare(`UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ?`).run(matchId);
+  db.prepare(
+    `UPDATE matches SET status = 'completed', winner_team_id = ?, result_text = ?, mom_player_key = ?, best_batter_key = ?, best_bowler_key = ? WHERE id = ?`
+  ).run(winnerId, resultText, momKey, bestBat, bestBowl, matchId);
+
+  // If this match is a tournament final, compute & persist Man of the Tournament
+  if (full.match.is_final && full.match.tournament_id) {
+    const tDetails = computeTournamentDetails(full.match.tournament_id);
+    if (tDetails?.manOfTheTournament) {
+      db.prepare(`UPDATE tournaments SET status = 'completed', mot_player_key = ? WHERE id = ?`).run(
+        tDetails.manOfTheTournament.playerKey,
+        full.match.tournament_id
+      );
+    }
+  }
+}
+
+matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
+  const statusFilter = req.query.status ? String(req.query.status) : '';
+  const formatFilter = req.query.format ? String(req.query.format) : '';
+  const scope = req.query.scope ? String(req.query.scope) : 'explore';
+  const userId = req.user?.userId || null;
+
+  let sql = `SELECT m.id FROM matches m WHERE 1=1`;
+  const params: any[] = [];
+
+  if (scope === 'feed' && userId) {
+    sql += ` AND (
+      m.host_id = ?
+      OR m.scorer_id = ?
+      OR EXISTS (SELECT 1 FROM match_squads ms WHERE ms.match_id = m.id AND ms.player_key = ?)
+      OR EXISTS (SELECT 1 FROM match_likes ml WHERE ml.match_id = m.id AND ml.user_id = ?)
+      OR (m.tournament_id IS NOT NULL AND EXISTS (SELECT 1 FROM tournament_likes tl WHERE tl.tournament_id = m.tournament_id AND tl.user_id = ?))
+    )`;
+    params.push(userId, userId, `user:${userId}`, userId, userId);
+  }
+
+  if (statusFilter) {
+    sql += ` AND m.status = ?`;
+    params.push(statusFilter);
+  }
+  if (formatFilter) {
+    sql += ` AND m.format = ?`;
+    params.push(formatFilter);
+  }
+  sql += ` ORDER BY CASE m.status WHEN 'live' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END, m.match_date DESC, m.created_at DESC`;
+
+  const rows = db.prepare(sql).all(...params) as { id: string }[];
+  const list = rows
+    .map((r) => getFullMatchState(r.id))
+    .filter(Boolean)
+    .map((full) => {
+      const mId = full!.match.id;
+      const likeCountRow = db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(mId) as any;
+      const isLikedRow = userId
+        ? db.prepare(`SELECT 1 FROM match_likes WHERE match_id = ? AND user_id = ?`).get(mId, userId)
+        : null;
+      const isTourLikedRow =
+        userId && full!.match.tournament_id
+          ? db
+              .prepare(`SELECT 1 FROM tournament_likes WHERE tournament_id = ? AND user_id = ?`)
+              .get(full!.match.tournament_id, userId)
+          : null;
+
+      return {
+        id: mId,
+        title: full!.match.title,
+        format: full!.match.format,
+        oversPerInnings: full!.match.overs_per_innings,
+        status: full!.match.status,
+        venue: full!.match.venue,
+        matchDate: full!.match.match_date,
+        matchTime: full!.match.match_time,
+        seriesName: full!.match.seriesName,
+        tournamentId: full!.match.tournament_id,
+        resultText: full!.match.result_text,
+        hostId: full!.match.host_id,
+        scorerId: full!.match.scorer_id,
+        isLiked: Boolean(isLikedRow),
+        isTournamentLiked: Boolean(isTourLikedRow),
+        likesCount: likeCountRow?.c || 0,
+        teamA: {
+          id: full!.teamA.id,
+          name: full!.teamA.name,
+          shortName: full!.teamA.short_name,
+          color: full!.teamA.color,
+          innings: full!.innings.find((i) => i.battingTeamId === full!.teamA.id) || null,
+        },
+        teamB: {
+          id: full!.teamB.id,
+          name: full!.teamB.name,
+          shortName: full!.teamB.short_name,
+          color: full!.teamB.color,
+          innings: full!.innings.find((i) => i.battingTeamId === full!.teamB.id) || null,
+        },
+      };
+    });
+
+  res.json({ matches: list });
+});
+
+matchesRouter.post('/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const exists = db.prepare(`SELECT id FROM matches WHERE id = ?`).get(matchId);
+  if (!exists) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  db.prepare(`INSERT OR IGNORE INTO match_likes (user_id, match_id, created_at) VALUES (?, ?, ?)`).run(
+    req.user!.userId,
+    matchId,
+    new Date().toISOString()
+  );
+  const count = (db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(matchId) as any)?.c || 0;
+  res.json({ isLiked: true, likesCount: count });
+});
+
+matchesRouter.delete('/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  db.prepare(`DELETE FROM match_likes WHERE user_id = ? AND match_id = ?`).run(req.user!.userId, matchId);
+  const count = (db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(matchId) as any)?.c || 0;
+  res.json({ isLiked: false, likesCount: count });
+});
+
+matchesRouter.get('/:id', optionalAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const full = getFullMatchState(matchId);
+  if (!full) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  const userId = req.user?.userId || null;
+  const likesCount = (db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(matchId) as any)?.c || 0;
+  const isLiked = userId
+    ? Boolean(db.prepare(`SELECT 1 FROM match_likes WHERE match_id = ? AND user_id = ?`).get(matchId, userId))
+    : false;
+  res.json({ ...full, isLiked, likesCount });
+});
+
+const createMatchSchema = z.object({
+  title: z.string().min(2).max(120).optional(),
+  seriesName: z.string().max(100).optional(),
+  matchesCount: z.number().int().min(1).max(15).default(1),
+  format: z.enum(['pro', 'gully']).default('pro'),
+  oversPerInnings: z.number().int().min(1).max(90).default(20),
+  teamAId: z.string().min(1),
+  teamBId: z.string().min(1),
+  venue: z.string().max(120).default('Local Cricket Ground'),
+  matchDate: z.string().default(() => new Date().toISOString().slice(0, 10)),
+  matchTime: z.string().default('04:00 PM'),
+  umpires: z.string().max(120).optional(),
+  streamingUrl: z.string().max(250).optional(),
+  tournamentId: z.string().optional(),
+  isFinal: z.boolean().default(false),
+});
+
+matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
+  const parsed = createMatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid match details' });
+    return;
+  }
+  const d = parsed.data;
+  if (d.teamAId === d.teamBId) {
+    res.status(400).json({ error: 'Team A and Team B must be different' });
+    return;
+  }
+  const teamA = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(d.teamAId) as any;
+  const teamB = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(d.teamBId) as any;
+  if (!teamA || !teamB) {
+    res.status(404).json({ error: 'Selected teams not found' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  let tournamentId = d.tournamentId || null;
+
+  // If Multi-Match Series (matchesCount > 1), automatically create a series container
+  if (!tournamentId && d.matchesCount > 1) {
+    tournamentId = `ser_${crypto.randomUUID().slice(0, 10)}`;
+    const serName = d.seriesName?.trim() || `${teamA.short_name} vs ${teamB.short_name} Series`;
+    db.prepare(
+      `INSERT INTO tournaments (id, host_id, name, type, format, overs_per_innings, start_date, venue, status, created_at)
+       VALUES (?, ?, ?, 'series', ?, ?, ?, ?, 'ongoing', ?)`
+    ).run(tournamentId, req.user!.userId, serName, d.format, d.oversPerInnings, d.matchDate, d.venue, now);
+
+    db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
+      tournamentId,
+      teamA.id
+    );
+    db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
+      tournamentId,
+      teamB.id
+    );
+  }
+
+  const createdIds: string[] = [];
+  for (let i = 1; i <= d.matchesCount; i++) {
+    const mId = `match_${crypto.randomUUID().slice(0, 10)}`;
+    const mTitle =
+      d.matchesCount > 1
+        ? `${teamA.name} vs ${teamB.name}, Match ${i}`
+        : d.title?.trim() || `${teamA.name} vs ${teamB.name}`;
+    db.prepare(
+      `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, overs_per_innings, team_a_id, team_b_id, venue, match_date, match_time, umpires, streaming_url, status, current_innings, is_final, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'upcoming', 1, ?, ?)`
+    ).run(
+      mId,
+      req.user!.userId,
+      req.user!.userId,
+      tournamentId,
+      i,
+      mTitle,
+      d.format,
+      d.oversPerInnings,
+      teamA.id,
+      teamB.id,
+      d.venue,
+      d.matchDate,
+      d.matchTime,
+      d.umpires || '',
+      d.streamingUrl || '',
+      d.isFinal && i === d.matchesCount ? 1 : 0,
+      now
+    );
+    copyTeamToMatchSquad(mId, teamA.id);
+    copyTeamToMatchSquad(mId, teamB.id);
+    createdIds.push(mId);
+  }
+
+  res.status(201).json({
+    matchId: createdIds[0],
+    matchIds: createdIds,
+    tournamentId,
+    match: getFullMatchState(createdIds[0]),
+  });
+});
+
+matchesRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  if (match.host_id !== req.user!.userId) {
+    res.status(403).json({ error: 'Only the host can edit match schedule or overs' });
+    return;
+  }
+
+  const { oversPerInnings, matchDate, matchTime, venue, umpires, streamingUrl, title, isFinal } =
+    req.body;
+  db.prepare(
+    `UPDATE matches SET
+      overs_per_innings = ?, match_date = ?, match_time = ?, venue = ?, umpires = ?, streaming_url = ?, title = ?, is_final = ?
+     WHERE id = ?`
+  ).run(
+    oversPerInnings ?? match.overs_per_innings,
+    matchDate ?? match.match_date,
+    matchTime ?? match.match_time,
+    venue ?? match.venue,
+    umpires ?? match.umpires,
+    streamingUrl ?? match.streaming_url,
+    title ?? match.title,
+    isFinal !== undefined ? (isFinal ? 1 : 0) : match.is_final,
+    matchId
+  );
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.post('/:id/toss', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  if (!isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can start the match' });
+    return;
+  }
+
+  const { tossWinnerId, tossDecision } = req.body;
+  if (![match.team_a_id, match.team_b_id].includes(tossWinnerId)) {
+    res.status(400).json({ error: 'Invalid toss winner' });
+    return;
+  }
+  const decision = tossDecision === 'bowl' ? 'bowl' : 'bat';
+  const batFirst =
+    decision === 'bat'
+      ? tossWinnerId
+      : tossWinnerId === match.team_a_id
+      ? match.team_b_id
+      : match.team_a_id;
+  const bowlFirst = batFirst === match.team_a_id ? match.team_b_id : match.team_a_id;
+
+  db.prepare(
+    `UPDATE matches SET toss_winner_id = ?, toss_decision = ?, batting_first_team_id = ?, status = 'live', current_innings = 1 WHERE id = ?`
+  ).run(tossWinnerId, decision, batFirst, matchId);
+
+  db.prepare(
+    `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+     VALUES (?, 1, ?, ?)`
+  ).run(matchId, batFirst, bowlFirst);
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.post('/:id/squad', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  const { teamId, playerKey, squadRole, enteredAsImpact, isCaptain, isWk, displayName, battingHand, bowlingArm, bowlingStyle, playingRole } = req.body;
+
+  // Check host, scorer, or captain
+  const isCap = db
+    .prepare(`SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? AND is_captain = 1`)
+    .get(teamId, req.user!.userId);
+  if (!isScorerOrHost(match, req.user!.userId) && !isCap) {
+    res.status(403).json({ error: 'Only host, scorer, or team captain can edit match squads' });
+    return;
+  }
+
+  const existing = db
+    .prepare(`SELECT * FROM match_squads WHERE match_id = ? AND team_id = ? AND player_key = ?`)
+    .get(matchId, teamId, playerKey) as any;
+
+  if (existing) {
+    db.prepare(
+      `UPDATE match_squads SET
+        squad_role = ?, entered_as_impact = ?, is_captain = ?, is_wk = ?
+       WHERE id = ?`
+    ).run(
+      squadRole ?? existing.squad_role,
+      enteredAsImpact !== undefined ? (enteredAsImpact ? 1 : 0) : existing.entered_as_impact,
+      isCaptain !== undefined ? (isCaptain ? 1 : 0) : existing.is_captain,
+      isWk !== undefined ? (isWk ? 1 : 0) : existing.is_wk,
+      existing.id
+    );
+  } else {
+    const newKey = playerKey || `member:unreg_${crypto.randomUUID().slice(0, 8)}`;
+    db.prepare(
+      `INSERT INTO match_squads (id, match_id, team_id, player_key, display_name, is_registered, is_accepted, squad_role, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, entered_as_impact, batting_order)
+       VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 99)`
+    ).run(
+      `sq_${crypto.randomUUID().slice(0, 10)}`,
+      matchId,
+      teamId,
+      newKey,
+      displayName || 'Player',
+      squadRole || 'playing_xi',
+      isCaptain ? 1 : 0,
+      isWk ? 1 : 0,
+      battingHand || 'right',
+      bowlingArm || 'right',
+      bowlingStyle || 'Medium Fast',
+      playingRole || 'Batter',
+      enteredAsImpact ? 1 : 0
+    );
+  }
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.post('/:id/crease', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can set batters/bowler' });
+    return;
+  }
+  const inningsNumber = Number(req.body.inningsNumber || match.current_innings);
+  const st = db
+    .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = ?`)
+    .get(matchId, inningsNumber) as any;
+  if (!st) {
+    res.status(404).json({ error: 'Innings not initialized' });
+    return;
+  }
+
+  const nextStriker = req.body.strikerKey !== undefined ? req.body.strikerKey : st.striker_key;
+  const nextNonStriker =
+    req.body.nonStrikerKey !== undefined ? req.body.nonStrikerKey : st.non_striker_key;
+  const nextBowler = req.body.bowlerKey !== undefined ? req.body.bowlerKey : st.bowler_key;
+  if (nextStriker && nextNonStriker && nextStriker === nextNonStriker) {
+    res.status(400).json({ error: 'Striker and non-striker must be different batters' });
+    return;
+  }
+  const isGully = match.format === 'gully';
+  const awaiting = nextStriker && (isGully || nextNonStriker) ? 0 : st.awaiting_next_batter;
+
+  db.prepare(
+    `UPDATE match_innings_state SET striker_key = ?, non_striker_key = ?, bowler_key = ?, awaiting_next_batter = ?
+     WHERE match_id = ? AND innings_number = ?`
+  ).run(nextStriker, nextNonStriker, nextBowler, awaiting, matchId, inningsNumber);
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+// Mid-over bowler retired hurt (allowed in both Pro & Gully) — teammate completes remaining balls of the over
+matchesRouter.post('/:id/bowler-retired-hurt', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can retire an injured bowler' });
+    return;
+  }
+  const st = db
+    .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = ?`)
+    .get(matchId, match.current_innings) as any;
+  if (!st || !st.bowler_key) {
+    res.status(400).json({ error: 'No active bowler in the current over to retire hurt' });
+    return;
+  }
+  const replacementBowlerKey = String(req.body.replacementBowlerKey || '').trim();
+  if (!replacementBowlerKey) {
+    res.status(400).json({ error: 'Select a teammate to bowl the remaining balls of the over' });
+    return;
+  }
+  if (replacementBowlerKey === st.bowler_key) {
+    res.status(400).json({ error: 'Replacement bowler must be a different teammate' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE match_innings_state SET bowler_key = ? WHERE match_id = ? AND innings_number = ?`
+  ).run(replacementBowlerKey, matchId, match.current_innings);
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+const scoreBallSchema = z.object({
+  runsScored: z.number().int().min(0).max(7).default(0),
+  extraType: z.enum(['none', 'wide', 'noball', 'bye', 'legbye']).default('none'),
+  extraRuns: z.number().int().min(0).max(12).default(0),
+  isWicket: z.boolean().default(false),
+  wicketType: z
+    .enum([
+      'none',
+      'bowled',
+      'lbw',
+      'stumped',
+      'caught',
+      'run_out',
+      'hit_wicket',
+      'retired_hurt',
+      'retired_declared',
+    ])
+    .default('none'),
+  dismissedKey: z.string().optional(),
+  fielderKey: z.string().optional(),
+  fielderName: z.string().optional(),
+  assistFielderKey: z.string().optional(),
+  assistFielderName: z.string().optional(),
+  runoutEnd: z.enum(['none', 'batsman_end', 'bowler_end']).default('none'),
+  directThrow: z.boolean().default(false),
+  halfCriss: z.boolean().default(false),
+  outfieldZone: z.string().default(''),
+  outfieldX: z.number().min(0).max(100).default(50),
+  outfieldY: z.number().min(0).max(100).default(50),
+  isSuperOver: z.boolean().default(false),
+});
+
+matchesRouter.post('/:id/balls', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  if (!isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can score balls' });
+    return;
+  }
+
+  const parsed = scoreBallSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid ball payload' });
+    return;
+  }
+  const d = parsed.data;
+
+  const st = db
+    .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = ?`)
+    .get(matchId, match.current_innings) as any;
+  const isGully = match.format === 'gully';
+  if (!st || !st.striker_key || (!isGully && !st.non_striker_key) || !st.bowler_key) {
+    res.status(400).json({
+      error: isGully
+        ? 'Select striker and current bowler before scoring (non-striker optional in Gully)'
+        : 'Select striker, non-striker, and current bowler before scoring',
+    });
+    return;
+  }
+
+  const existingBalls = db
+    .prepare(`SELECT * FROM balls WHERE match_id = ? AND innings_number = ? ORDER BY seq ASC`)
+    .all(matchId, match.current_innings) as unknown as BallRow[];
+
+  const legalCount = existingBalls.filter((b) => b.is_legal === 1 && b.is_super_over === 0).length;
+  const overNumber = Math.floor(legalCount / 6);
+  const legalInCurrentOver = legalCount % 6;
+
+  const isLegal = d.extraType === 'wide' || d.extraType === 'noball' ? 0 : 1;
+  const ballInOver = isLegal ? legalInCurrentOver + 1 : legalInCurrentOver + 1;
+  const seq = existingBalls.length > 0 ? existingBalls[existingBalls.length - 1].seq + 1 : 1;
+
+  // Calculate total runs & extras properly
+  let extraRuns = d.extraRuns;
+  let runsScored = d.runsScored;
+  if (d.extraType === 'wide') {
+    extraRuns = Math.max(1, d.extraRuns);
+    runsScored = 0;
+  } else if (d.extraType === 'noball') {
+    extraRuns = 1;
+  } else if (d.extraType === 'bye' || d.extraType === 'legbye') {
+    extraRuns = Math.max(1, d.extraRuns);
+    runsScored = 0;
+  } else {
+    extraRuns = 0;
+  }
+
+  const totalRuns = runsScored + extraRuns;
+  const isFour = runsScored === 4 ? 1 : 0;
+  const isSix = runsScored === 6 ? 1 : 0;
+
+  const squads = db
+    .prepare(`SELECT * FROM match_squads WHERE match_id = ?`)
+    .all(matchId) as any[];
+  const getSquadName = (key: string) => {
+    const sp = squads.find((s) => s.player_key === key);
+    return sp ? formatPlayerLabel(sp) : key;
+  };
+
+  const commentary = generateBallCommentary({
+    bowlerName: getSquadName(st.bowler_key),
+    strikerName: getSquadName(st.striker_key),
+    runsScored,
+    extraType: d.extraType,
+    extraRuns,
+    totalRuns,
+    isFour: Boolean(isFour),
+    isSix: Boolean(isSix),
+    isWicket: d.isWicket,
+    wicketType: d.wicketType,
+    fielderName: d.fielderKey ? getSquadName(d.fielderKey) : d.fielderName || '',
+    outfieldZone: d.outfieldZone,
+    format: match.format,
+    halfCriss: d.halfCriss,
+  });
+
+  const ballId = `b_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO balls (id, match_id, innings_number, seq, over_number, ball_in_over, striker_key, non_striker_key, bowler_key, runs_scored, extra_type, extra_runs, total_runs, is_legal, is_four, is_six, is_wicket, wicket_type, dismissed_key, fielder_key, fielder_name, assist_fielder_key, assist_fielder_name, runout_end, direct_throw, half_criss, outfield_zone, outfield_x, outfield_y, commentary, is_super_over, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    ballId,
+    matchId,
+    match.current_innings,
+    seq,
+    overNumber,
+    ballInOver,
+    st.striker_key,
+    st.non_striker_key,
+    st.bowler_key,
+    runsScored,
+    d.extraType,
+    extraRuns,
+    totalRuns,
+    isLegal,
+    isFour,
+    isSix,
+    d.isWicket ? 1 : 0,
+    d.isWicket ? d.wicketType : 'none',
+    d.isWicket ? d.dismissedKey || st.striker_key : '',
+    d.fielderKey || '',
+    d.fielderName || '',
+    d.assistFielderKey || '',
+    d.assistFielderName || '',
+    d.runoutEnd,
+    d.directThrow ? 1 : 0,
+    d.halfCriss ? 1 : 0,
+    d.outfieldZone,
+    d.outfieldX,
+    d.outfieldY,
+    commentary,
+    d.isSuperOver ? 1 : 0,
+    now
+  );
+
+  const resolvedDismissed =
+    d.dismissedKey && (d.dismissedKey === st.striker_key || d.dismissedKey === st.non_striker_key)
+      ? d.dismissedKey
+      : st.striker_key;
+
+  const strikeUpdate = computeNextStrike({
+    strikerKey: st.striker_key,
+    nonStrikerKey: st.non_striker_key,
+    runsScored,
+    extraType: d.extraType,
+    extraRuns,
+    halfCriss: d.halfCriss,
+    isLegal: Boolean(isLegal),
+    currentLegalBallsInOver: legalInCurrentOver,
+    isWicket: d.isWicket,
+    wicketType: d.wicketType,
+    dismissedKey: resolvedDismissed,
+  });
+
+  db.prepare(
+    `UPDATE match_innings_state SET
+      striker_key = ?, non_striker_key = ?,
+      bowler_key = ?, last_bowler_key = ?,
+      awaiting_next_batter = ?
+     WHERE match_id = ? AND innings_number = ?`
+  ).run(
+    strikeUpdate.nextStriker,
+    strikeUpdate.nextNonStriker,
+    strikeUpdate.overEnded ? '' : st.bowler_key,
+    strikeUpdate.overEnded ? st.bowler_key : st.last_bowler_key,
+    strikeUpdate.awaitingNextBatter ? 1 : 0,
+    matchId,
+    match.current_innings
+  );
+
+  // Auto-check innings end / match chase win
+  let full = getFullMatchState(matchId)!;
+  const curInn = full.innings.find((i) => i.inningsNumber === match.current_innings);
+  if (curInn) {
+    const maxBalls = match.overs_per_innings * 6;
+    if (match.current_innings === 2 && full.innings[0]) {
+      if (curInn.totalRuns > full.innings[0].totalRuns) {
+        finalizeMatchResult(matchId);
+        full = getFullMatchState(matchId)!;
+      } else if (curInn.legalBalls >= maxBalls || curInn.wickets >= 10) {
+        finalizeMatchResult(matchId);
+        full = getFullMatchState(matchId)!;
+      }
+    } else if (match.current_innings === 1) {
+      if (curInn.legalBalls >= maxBalls || curInn.wickets >= 10) {
+        db.prepare(
+          `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = 1`
+        ).run(matchId);
+        full = getFullMatchState(matchId)!;
+      }
+    }
+  }
+
+  broadcastMatchUpdate(matchId, full);
+  res.status(201).json(full);
+});
+
+matchesRouter.delete('/:id/balls/last', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can undo balls' });
+    return;
+  }
+
+  const last = db
+    .prepare(
+      `SELECT * FROM balls WHERE match_id = ? AND innings_number = ? ORDER BY seq DESC LIMIT 1`
+    )
+    .get(matchId, match.current_innings) as unknown as BallRow | undefined;
+
+  if (!last) {
+    res.status(400).json({ error: 'No balls to undo in current innings' });
+    return;
+  }
+
+  db.prepare(`DELETE FROM balls WHERE id = ?`).run(last.id);
+  db.prepare(
+    `UPDATE match_innings_state SET striker_key = ?, non_striker_key = ?, bowler_key = ?, awaiting_next_batter = 0, is_completed = 0
+     WHERE match_id = ? AND innings_number = ?`
+  ).run(
+    last.striker_key,
+    last.non_striker_key,
+    last.bowler_key,
+    matchId,
+    match.current_innings
+  );
+
+  // If match had been completed on that ball, revert to live
+  if (match.status === 'completed') {
+    db.prepare(
+      `UPDATE matches SET status = 'live', winner_team_id = '', result_text = '', mom_player_key = '' WHERE id = ?`
+    ).run(matchId);
+  }
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.patch('/:id/balls/:ballId', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const ballId = String(req.params.ballId);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can edit balls' });
+    return;
+  }
+
+  const existing = db.prepare(`SELECT * FROM balls WHERE id = ? AND match_id = ?`).get(ballId, matchId) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Ball not found' });
+    return;
+  }
+
+  const runsScored = req.body.runsScored !== undefined ? Number(req.body.runsScored) : existing.runs_scored;
+  const extraType = req.body.extraType ?? existing.extra_type;
+  const extraRuns = req.body.extraRuns !== undefined ? Number(req.body.extraRuns) : existing.extra_runs;
+  const totalRuns = runsScored + extraRuns;
+  const isLegal = extraType === 'wide' || extraType === 'noball' ? 0 : 1;
+  const isFour = runsScored === 4 ? 1 : 0;
+  const isSix = runsScored === 6 ? 1 : 0;
+  const outfieldZone = req.body.outfieldZone ?? existing.outfield_zone;
+  const outfieldX = req.body.outfieldX ?? existing.outfield_x;
+  const outfieldY = req.body.outfieldY ?? existing.outfield_y;
+  const isWicket = req.body.isWicket !== undefined ? (req.body.isWicket ? 1 : 0) : existing.is_wicket;
+  const wicketType = req.body.wicketType ?? existing.wicket_type;
+  const commentary = req.body.commentary ?? existing.commentary;
+
+  db.prepare(
+    `UPDATE balls SET
+      runs_scored = ?, extra_type = ?, extra_runs = ?, total_runs = ?, is_legal = ?,
+      is_four = ?, is_six = ?, is_wicket = ?, wicket_type = ?,
+      outfield_zone = ?, outfield_x = ?, outfield_y = ?, commentary = ?
+     WHERE id = ?`
+  ).run(
+    runsScored,
+    extraType,
+    extraRuns,
+    totalRuns,
+    isLegal,
+    isFour,
+    isSix,
+    isWicket,
+    wicketType,
+    outfieldZone,
+    outfieldX,
+    outfieldY,
+    commentary,
+    ballId
+  );
+
+  replayInningsCrease(matchId, existing.innings_number);
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+// Replace wrong batter name mid-match while maintaining all runs, balls & stats intact!
+matchesRouter.post('/:id/swap-batter', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can rectify batter name' });
+    return;
+  }
+  const { inningsNumber, oldPlayerKey, newPlayerKey } = req.body;
+  const innNum = Number(inningsNumber || match.current_innings);
+  if (!oldPlayerKey || !newPlayerKey) {
+    res.status(400).json({ error: 'Both oldPlayerKey and newPlayerKey are required' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE balls SET striker_key = ? WHERE match_id = ? AND innings_number = ? AND striker_key = ?`
+  ).run(newPlayerKey, matchId, innNum, oldPlayerKey);
+  db.prepare(
+    `UPDATE balls SET non_striker_key = ? WHERE match_id = ? AND innings_number = ? AND non_striker_key = ?`
+  ).run(newPlayerKey, matchId, innNum, oldPlayerKey);
+  db.prepare(
+    `UPDATE balls SET dismissed_key = ? WHERE match_id = ? AND innings_number = ? AND dismissed_key = ?`
+  ).run(newPlayerKey, matchId, innNum, oldPlayerKey);
+
+  db.prepare(
+    `UPDATE match_innings_state SET striker_key = ? WHERE match_id = ? AND innings_number = ? AND striker_key = ?`
+  ).run(newPlayerKey, matchId, innNum, oldPlayerKey);
+  db.prepare(
+    `UPDATE match_innings_state SET non_striker_key = ? WHERE match_id = ? AND innings_number = ? AND non_striker_key = ?`
+  ).run(newPlayerKey, matchId, innNum, oldPlayerKey);
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.post('/:id/end-innings', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can end innings' });
+    return;
+  }
+
+  if (match.current_innings === 1) {
+    const st1 = db
+      .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = 1`)
+      .get(matchId) as any;
+    db.prepare(
+      `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = 1`
+    ).run(matchId);
+    db.prepare(`UPDATE matches SET current_innings = 2 WHERE id = ?`).run(matchId);
+    db.prepare(
+      `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+       VALUES (?, 2, ?, ?)`
+    ).run(matchId, st1.bowling_team_id, st1.batting_team_id);
+  } else {
+    finalizeMatchResult(matchId);
+  }
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.post('/:id/transfer-scorer', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  if (match.host_id !== req.user!.userId) {
+    res.status(403).json({ error: 'Only the match host can transfer scoring power' });
+    return;
+  }
+  const email = normalizeEmail(String(req.body.email || ''));
+  const targetUser = db
+    .prepare(`SELECT * FROM users WHERE LOWER(email) = LOWER(?)`)
+    .get(email) as any;
+  if (!targetUser) {
+    res.status(404).json({ error: 'No registered CriSco user found with that email ID' });
+    return;
+  }
+
+  db.prepare(`UPDATE matches SET scorer_id = ? WHERE id = ?`).run(targetUser.id, matchId);
+  db.prepare(
+    `INSERT INTO scorer_transfers (id, match_id, from_user_id, to_user_id, status, created_at)
+     VALUES (?, ?, ?, ?, 'accepted', ?)`
+  ).run(`st_${crypto.randomUUID().slice(0, 10)}`, matchId, req.user!.userId, targetUser.id, new Date().toISOString());
+
+  db.prepare(
+    `INSERT INTO notifications (id, user_id, type, title, message, payload_json, is_read, created_at)
+     VALUES (?, ?, 'scorer_assigned', ?, ?, ?, 0, ?)`
+  ).run(
+    `notif_${crypto.randomUUID().slice(0, 10)}`,
+    targetUser.id,
+    'Scorer Power Transferred',
+    `You have been assigned as Scorer for ${match.title}.`,
+    JSON.stringify({ matchId }),
+    new Date().toISOString()
+  );
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});

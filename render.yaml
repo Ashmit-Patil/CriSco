@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: crisco-api
+    runtime: node
+    rootDir: server
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FIREBASE_EMAIL_VERIFY
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: FIREBASE_WEB_API_KEY
+        sync: false
+      - key: CORS_ORIGIN
+        value: "*"

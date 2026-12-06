@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Database & Local Secrets
+server/data/
+*.db
+*.db-shm
+*.db-wal
+.jwt_secret
+
+# Build & Cache Artifacts
+server/dist/
+mobile/.expo/
+mobile/dist/
+mobile/dist-web/
+mobile/web-build/
+*.tsbuildinfo
+
+# Logs & OS Files
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db

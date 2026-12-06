@@ -1,0 +1,553 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Image,
+  Modal,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
+import { cardElevation, Colors } from '../../src/theme/colors';
+import { apiRequest } from '../../src/services/api';
+import { useAuth } from '../../src/context/AuthContext';
+import {
+  CricketEmblem,
+  FeedEmptyEmblem,
+  LiveIndicatorDot,
+  ShieldEmblem,
+  TrophyEmblem,
+} from '../../src/components/CriScoIcons';
+
+export default function HomeScreen() {
+  const router = useRouter();
+  const { user } = useAuth();
+  const [scope, setScope] = useState<'feed' | 'explore'>('feed');
+  const [matches, setMatches] = useState<any[]>([]);
+  const [filter, setFilter] = useState<'ALL' | 'live' | 'upcoming' | 'completed'>('ALL');
+  const [refreshing, setRefreshing] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+
+  const loadMatches = async (targetScope = scope) => {
+    try {
+      const effectiveScope = user ? targetScope : 'explore';
+      const res = await apiRequest<{ matches: any[] }>(`/api/matches?scope=${effectiveScope}`);
+      setMatches(res.matches || []);
+    } catch {
+      // ignore offline
+    }
+  };
+
+  useFocusEffect(
+    useCallback(() => {
+      loadMatches(scope);
+    }, [scope, user?.id])
+  );
+
+  useEffect(() => {
+    const t = setInterval(() => loadMatches(scope), 10000);
+    return () => clearInterval(t);
+  }, [scope, user?.id]);
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await loadMatches(scope);
+    setRefreshing(false);
+  };
+
+  const toggleLikeMatch = async (matchId: string, currentlyLiked: boolean) => {
+    if (!user) {
+      router.push('/(auth)/login');
+      return;
+    }
+    try {
+      const res = await apiRequest<{ isLiked: boolean; likesCount: number }>(
+        `/api/matches/${matchId}/like`,
+        { method: currentlyLiked ? 'DELETE' : 'POST' }
+      );
+      setMatches((prev) =>
+        prev.map((m) =>
+          m.id === matchId ? { ...m, isLiked: res.isLiked, likesCount: res.likesCount } : m
+        )
+      );
+      if (scope === 'feed' && !res.isLiked) {
+        loadMatches('feed');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const filteredMatches = matches.filter((m) => {
+    if (filter === 'ALL') return true;
+    return m.status === filter;
+  });
+
+  const handleHostOption = (path: string) => {
+    setPlusMenuOpen(false);
+    if (!user) {
+      router.push('/(auth)/login');
+      return;
+    }
+    router.push(path as any);
+  };
+
+  return (
+    <SafeAreaView style={styles.safe} edges={['top']}>
+      {/* Top Hero Header */}
+      <View style={styles.topBar}>
+        <View style={styles.topBarInner}>
+          <View style={styles.brandGroup}>
+            <Image
+              source={require('../../assets/splash-icon.png')}
+              style={styles.brandIcon}
+              resizeMode="contain"
+            />
+            <Text style={styles.logoText}>CriSco</Text>
+          </View>
+          <View style={styles.topActions}>
+            {user ? (
+              <TouchableOpacity style={styles.userPill} onPress={() => router.push('/(tabs)/profile')}>
+                <Ionicons name="person-circle-outline" size={17} color="#A7F3D0" />
+                <Text style={styles.userPillText}>{user.name.split(' ')[0]}</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity style={styles.loginBtn} onPress={() => router.push('/(auth)/login')}>
+                <Text style={styles.loginBtnText}>Sign In</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      </View>
+
+      {/* Personalized Feed vs Discover Segmented Toggle */}
+      {user ? (
+        <View style={styles.scopeWrap}>
+          <View style={styles.scopePillTrack}>
+            <TouchableOpacity
+              style={[styles.scopeBtn, scope === 'feed' && styles.scopeBtnActive]}
+              onPress={() => setScope('feed')}
+            >
+              <Text style={[styles.scopeText, scope === 'feed' && styles.scopeTextActive]}>
+                My Matches
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.scopeBtn, scope === 'explore' && styles.scopeBtnActive]}
+              onPress={() => setScope('explore')}
+            >
+              <Text style={[styles.scopeText, scope === 'explore' && styles.scopeTextActive]}>
+                Discover
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Minimalist Status Filter Pills */}
+      <View style={styles.filterWrap}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
+          {(
+            [
+              ['ALL', 'All'],
+              ['live', 'Live'],
+              ['upcoming', 'Upcoming'],
+              ['completed', 'Results'],
+            ] as const
+          ).map(([key, label]) => (
+            <TouchableOpacity
+              key={key}
+              style={[styles.filterChip, filter === key && styles.filterChipActive]}
+              onPress={() => setFilter(key)}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                {key === 'live' ? (
+                  <LiveIndicatorDot color={filter === key ? Colors.cbMint : Colors.cbWicketRed} />
+                ) : null}
+                <Text style={[styles.filterChipText, filter === key && styles.filterChipTextActive]}>
+                  {label}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      </View>
+
+      {/* Match Cards List */}
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={styles.listContent}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.cbGreen} />}
+      >
+        <View style={styles.centerColumn}>
+          {filteredMatches.map((m) => (
+            <TouchableOpacity
+              key={m.id}
+              style={styles.matchCard}
+              activeOpacity={0.88}
+              onPress={() => router.push(`/match/${m.id}`)}
+            >
+              <View style={styles.cardHeader}>
+                <Text style={styles.cardSeriesText} numberOfLines={1}>
+                  {m.seriesName ? `${m.seriesName} • ` : ''}
+                  {m.oversPerInnings} Ov • {m.format === 'pro' ? 'Pro' : 'Gully'}
+                </Text>
+                <View style={styles.cardHeaderRight}>
+                  <View
+                    style={[
+                      styles.statusBadge,
+                      m.status === 'live' && { backgroundColor: '#FEE2E2' },
+                      m.status === 'completed' && { backgroundColor: Colors.cbGreenLight },
+                      m.status === 'upcoming' && { backgroundColor: '#FEF3C7' },
+                    ]}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                      {m.status === 'live' ? <LiveIndicatorDot color={Colors.cbWicketRed} /> : null}
+                      <Text
+                        style={[
+                          styles.statusText,
+                          m.status === 'live' && { color: Colors.cbWicketRed },
+                          m.status === 'completed' && { color: Colors.cbGreenDark },
+                          m.status === 'upcoming' && { color: '#B45309' },
+                        ]}
+                      >
+                        {m.status === 'live'
+                          ? 'LIVE'
+                          : m.status === 'completed'
+                          ? 'RESULT'
+                          : 'UPCOMING'}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <TouchableOpacity
+                    hitSlop={10}
+                    style={styles.heartBtn}
+                    onPress={() => toggleLikeMatch(m.id, m.isLiked)}
+                  >
+                    <Ionicons
+                      name={m.isLiked ? 'heart' : 'heart-outline'}
+                      size={20}
+                      color={m.isLiked ? '#E11D48' : Colors.cbTextMuted}
+                    />
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <Text style={styles.matchTitle}>{m.title}</Text>
+
+              {/* Team A */}
+              <View style={styles.teamRow}>
+                <View style={styles.teamLeft}>
+                  <View style={[styles.teamCrest, { backgroundColor: m.teamA.color || Colors.cbGreen }]}>
+                    <Text style={styles.teamCrestText}>{m.teamA.shortName}</Text>
+                  </View>
+                  <Text style={styles.teamName}>{m.teamA.name}</Text>
+                </View>
+                <Text style={styles.teamScore}>
+                  {m.teamA.innings
+                    ? `${m.teamA.innings.totalRuns}/${m.teamA.innings.wickets} (${m.teamA.innings.overs})`
+                    : m.status === 'upcoming'
+                    ? '—'
+                    : 'Yet to bat'}
+                </Text>
+              </View>
+
+              {/* Team B */}
+              <View style={styles.teamRow}>
+                <View style={styles.teamLeft}>
+                  <View style={[styles.teamCrest, { backgroundColor: m.teamB.color || Colors.cbLinkBlue }]}>
+                    <Text style={styles.teamCrestText}>{m.teamB.shortName}</Text>
+                  </View>
+                  <Text style={styles.teamName}>{m.teamB.name}</Text>
+                </View>
+                <Text style={styles.teamScore}>
+                  {m.teamB.innings
+                    ? `${m.teamB.innings.totalRuns}/${m.teamB.innings.wickets} (${m.teamB.innings.overs})`
+                    : m.status === 'upcoming'
+                    ? '—'
+                    : 'Yet to bat'}
+                </Text>
+              </View>
+
+              <View style={styles.cardFooter}>
+                <Text style={styles.resultLine} numberOfLines={1}>
+                  {m.status === 'completed'
+                    ? m.resultText
+                    : m.status === 'live'
+                    ? m.venue
+                    : `${m.matchDate} • ${m.matchTime} • ${m.venue}`}
+                </Text>
+                {user && (user.id === m.hostId || user.id === m.scorerId) && m.status !== 'completed' ? (
+                  <TouchableOpacity
+                    style={styles.quickScoreBtn}
+                    onPress={() => router.push(`/scorer/${m.id}`)}
+                  >
+                    <Text style={styles.quickScoreText}>Score</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            </TouchableOpacity>
+          ))}
+
+          {filteredMatches.length === 0 && (
+            <View style={styles.emptyBox}>
+              {scope === 'feed' && user ? <FeedEmptyEmblem size={60} /> : <CricketEmblem size={56} />}
+              <Text style={styles.emptyTitle}>
+                {scope === 'feed' && user ? 'Your Match Feed is Quiet' : 'No Matches Yet'}
+              </Text>
+              <Text style={styles.emptyText}>
+                {scope === 'feed' && user
+                  ? 'Follow matches in Discover or create a new fixture below to populate your feed.'
+                  : 'Tap the + button below to start a match, host a series, or build a squad.'}
+              </Text>
+              {scope === 'feed' && user ? (
+                <TouchableOpacity style={styles.exploreCta} onPress={() => setScope('explore')}>
+                  <Text style={styles.exploreCtaText}>Browse Discover</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          )}
+        </View>
+      </ScrollView>
+
+      {/* "+" HOST FAB */}
+      <TouchableOpacity style={styles.fab} activeOpacity={0.9} onPress={() => setPlusMenuOpen(true)}>
+        <Ionicons name="add" size={30} color="#FFFFFF" />
+      </TouchableOpacity>
+
+      {/* Host Menu Sheet */}
+      <Modal visible={plusMenuOpen} transparent animationType="fade">
+        <TouchableOpacity
+          style={styles.modalBackdrop}
+          activeOpacity={1}
+          onPress={() => setPlusMenuOpen(false)}
+        >
+          <View style={styles.plusSheet}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.plusTitle}>Create</Text>
+            <TouchableOpacity style={styles.plusOption} onPress={() => handleHostOption('/create/match')}>
+              <CricketEmblem size={42} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.plusOptionTitle}>Start a Match</Text>
+                <Text style={styles.plusOptionSub}>Single match with Pro or Gully scoring</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={Colors.cbTextMuted} />
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.plusOption} onPress={() => handleHostOption('/create/tournament')}>
+              <TrophyEmblem size={42} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.plusOptionTitle}>Host Tournament / Series</Text>
+                <Text style={styles.plusOptionSub}>Bilateral series or multi-team competition</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={Colors.cbTextMuted} />
+            </TouchableOpacity>
+
+            <TouchableOpacity style={styles.plusOption} onPress={() => handleHostOption('/create/team')}>
+              <ShieldEmblem size={42} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.plusOptionTitle}>Create a Team</Text>
+                <Text style={styles.plusOptionSub}>Custom crest, captain & squad invites</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={Colors.cbTextMuted} />
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </Modal>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: Colors.cbBg },
+  topBar: {
+    backgroundColor: Colors.cbHero,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  topBarInner: {
+    maxWidth: 720,
+    width: '100%',
+    alignSelf: 'center',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  logoText: { color: '#FFFFFF', fontSize: 22, fontWeight: '900', letterSpacing: 0.3 },
+  brandGroup: { flexDirection: 'row', alignItems: 'center', gap: 9 },
+  brandIcon: { width: 30, height: 30 },
+  topActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  loginBtn: { backgroundColor: Colors.cbMint, paddingHorizontal: 15, paddingVertical: 7, borderRadius: 18 },
+  loginBtnText: { color: '#002B2C', fontWeight: '800', fontSize: 12.5 },
+  userPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.16)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 18,
+  },
+  userPillText: { color: '#FFFFFF', fontWeight: '700', fontSize: 12.5 },
+  scopeWrap: {
+    backgroundColor: Colors.cbHero,
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+  },
+  scopePillTrack: {
+    flexDirection: 'row',
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    borderRadius: 12,
+    padding: 4,
+    gap: 4,
+    maxWidth: 460,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  scopeBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 9,
+    alignItems: 'center',
+  },
+  scopeBtnActive: { backgroundColor: '#FFFFFF' },
+  scopeText: { color: '#CCFBF1', fontSize: 13, fontWeight: '700' },
+  scopeTextActive: { color: Colors.cbHero, fontWeight: '800' },
+  filterWrap: {
+    backgroundColor: '#FFFFFF',
+    borderBottomWidth: 1,
+    borderBottomColor: Colors.cbBorder,
+  },
+  filterRow: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+    flexGrow: 1,
+    justifyContent: 'center',
+  },
+  filterChip: {
+    paddingHorizontal: 15,
+    paddingVertical: 7,
+    borderRadius: 20,
+    backgroundColor: Colors.cbSurface,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+  },
+  filterChipActive: { backgroundColor: Colors.cbHero, borderColor: Colors.cbHero },
+  filterChipText: { fontSize: 12.5, fontWeight: '600', color: Colors.cbTextMuted },
+  filterChipTextActive: { color: '#FFFFFF', fontWeight: '700' },
+  listContent: { padding: 14, paddingBottom: 96 },
+  centerColumn: { width: '100%', maxWidth: 720, alignSelf: 'center', gap: 12 },
+  matchCard: {
+    backgroundColor: Colors.cbCard,
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    ...cardElevation,
+  },
+  cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
+  cardSeriesText: { fontSize: 11.5, color: Colors.cbTextMuted, fontWeight: '600', flex: 1, marginRight: 8 },
+  cardHeaderRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  statusBadge: { paddingHorizontal: 9, paddingVertical: 3, borderRadius: 12 },
+  statusText: { fontSize: 10, fontWeight: '800', letterSpacing: 0.4 },
+  heartBtn: { padding: 2 },
+  matchTitle: { fontSize: 15.5, fontWeight: '800', color: Colors.cbText, marginBottom: 12 },
+  teamRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 9 },
+  teamLeft: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, marginRight: 8 },
+  teamCrest: { width: 32, height: 32, borderRadius: 16, justifyContent: 'center', alignItems: 'center' },
+  teamCrestText: { color: '#FFFFFF', fontSize: 10.5, fontWeight: '900' },
+  teamName: { fontSize: 14.5, fontWeight: '700', color: Colors.cbText, flex: 1 },
+  teamScore: { fontSize: 15, fontWeight: '800', color: Colors.cbText },
+  cardFooter: {
+    marginTop: 8,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F5F9',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  resultLine: { fontSize: 12, color: Colors.cbGreenDark, fontWeight: '600', flex: 1, marginRight: 8 },
+  quickScoreBtn: {
+    backgroundColor: Colors.cbHero,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 14,
+  },
+  quickScoreText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
+  emptyBox: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 18,
+    padding: 36,
+    alignItems: 'center',
+    gap: 10,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    marginTop: 8,
+    ...cardElevation,
+  },
+  emptyTitle: { fontSize: 17, fontWeight: '800', color: Colors.cbText, marginTop: 4 },
+  emptyText: { color: Colors.cbTextMuted, textAlign: 'center', fontSize: 13, lineHeight: 19, maxWidth: 320 },
+  exploreCta: { backgroundColor: Colors.cbHero, paddingHorizontal: 22, paddingVertical: 11, borderRadius: 22, marginTop: 6 },
+  exploreCtaText: { color: '#FFFFFF', fontWeight: '800', fontSize: 13 },
+  fab: {
+    position: 'absolute',
+    right: 20,
+    bottom: 22,
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    backgroundColor: Colors.cbHero,
+    justifyContent: 'center',
+    alignItems: 'center',
+    elevation: 6,
+    shadowColor: '#003839',
+    shadowOpacity: 0.3,
+    shadowRadius: 10,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.5)',
+    justifyContent: 'flex-end',
+  },
+  plusSheet: {
+    backgroundColor: '#FFFFFF',
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    padding: 20,
+    paddingBottom: 28,
+    gap: 10,
+    maxWidth: 540,
+    width: '100%',
+    alignSelf: 'center',
+  },
+  sheetHandle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#E2E8F0',
+    alignSelf: 'center',
+    marginBottom: 4,
+  },
+  plusTitle: { fontSize: 17.5, fontWeight: '800', color: Colors.cbText, marginBottom: 4 },
+  plusOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 13,
+    borderRadius: 14,
+    backgroundColor: Colors.cbSurface,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+  },
+  plusOptionTitle: { fontSize: 15, fontWeight: '800', color: Colors.cbText },
+  plusOptionSub: { fontSize: 12, color: Colors.cbTextMuted, marginTop: 1 },
+});
