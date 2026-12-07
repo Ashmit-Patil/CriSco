@@ -15,5 +15,7 @@ services:
         generateValue: true
       - key: FIREBASE_WEB_API_KEY
         sync: false
+      - key: DATABASE_URL
+        sync: false
       - key: CORS_ORIGIN
         value: "*"

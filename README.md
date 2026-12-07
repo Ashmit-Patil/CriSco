@@ -88,6 +88,8 @@ npm run dev
 The API & WebSocket server listens on `http://localhost:4000` (`GET /health`).
 
 > In local development (`NODE_ENV !== 'production'`), if no email provider is configured in `server/.env`, generated verification OTPs are logged to the backend console. Setting `FIREBASE_EMAIL_VERIFY=true` + `FIREBASE_WEB_API_KEY` enables live Firebase email link verification (up to 1,000 free/day).
+>
+> **Persistent Storage on Ephemeral Hosts (Render Free Tier):** Locally, CriSco uses embedded `node:sqlite` (`server/data/crisco.db`). When deploying to ephemeral containers (such as Render Free Web Services), set `DATABASE_URL` to a free PostgreSQL connection string (e.g., Neon or Supabase) so SQLite snapshots automatically sync and restore across container restarts (`GET /health` reports `"persistence": "postgres-snapshot"`).
 
 ### 2. Start the Mobile / Web App
 ```bash

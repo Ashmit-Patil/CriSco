@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import { z } from 'zod';
-import { db } from '../db/database.js';
+import { db, flushDbBackup } from '../db/database.js';
 import {
   checkAndCleanupFirebaseEmailVerification,
   getOtpGatewayCapabilities,
@@ -404,6 +404,7 @@ authRouter.post('/signup/verify-otp', async (req, res) => {
 
   const { displayName, dob, passwordHash } = verified.payload;
   const session = createAccountAndClaimSlots(normEmail, displayName, dob, passwordHash);
+  await flushDbBackup();
   res.status(201).json(session);
 });
 
@@ -507,6 +508,7 @@ authRouter.post('/forgot-password/verify', async (req, res) => {
     passwordHash,
     verified.row.email
   );
+  await flushDbBackup();
 
   res.json({ ok: true, message: 'Password updated successfully. Sign in with your new password.' });
 });

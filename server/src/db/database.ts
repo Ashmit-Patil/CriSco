@@ -1,6 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import fs from 'node:fs';
+import {
+  closeRemoteDbSync,
+  hasRemoteSnapshotStore,
+  restoreDatabaseFromRemote,
+  scheduleRemoteDbSync,
+  syncDatabaseToRemote,
+} from './persistence.js';
 
 const dataDir = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -10,10 +17,28 @@ if (!fs.existsSync(dataDir)) {
 }
 
 const dbPath = path.join(dataDir, 'crisco.db');
+await restoreDatabaseFromRemote(dbPath);
+
 export const db = new DatabaseSync(dbPath);
 
 db.exec(`PRAGMA journal_mode = WAL;`);
 db.exec(`PRAGMA foreign_keys = ON;`);
+
+export function isRemoteDbEnabled(): boolean {
+  return hasRemoteSnapshotStore();
+}
+
+export function scheduleDbBackup(): void {
+  scheduleRemoteDbSync(db, dbPath);
+}
+
+export async function flushDbBackup(): Promise<void> {
+  await syncDatabaseToRemote(db, dbPath);
+}
+
+export async function closeDbPersistence(): Promise<void> {
+  await closeRemoteDbSync(db, dbPath);
+}
 
 export function initSchema(): void {
   db.exec(`

@@ -11,7 +11,12 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initSchema } from './db/database.js';
+import {
+  closeDbPersistence,
+  initSchema,
+  isRemoteDbEnabled,
+  scheduleDbBackup,
+} from './db/database.js';
 import { authRouter } from './routes/auth.js';
 import { usersRouter } from './routes/users.js';
 import { teamsRouter } from './routes/teams.js';
@@ -55,6 +60,22 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+app.use('/api', (req, res, next) => {
+  if (
+    req.method === 'POST' ||
+    req.method === 'PUT' ||
+    req.method === 'PATCH' ||
+    req.method === 'DELETE'
+  ) {
+    res.on('finish', () => {
+      if (res.statusCode < 500) {
+        scheduleDbBackup();
+      }
+    });
+  }
+  next();
+});
+
 app.use('/api', apiLimiter);
 app.use('/api/auth', authLimiter, authRouter);
 app.use('/api/users', usersRouter);
@@ -63,7 +84,12 @@ app.use('/api/matches', matchesRouter);
 app.use('/api/tournaments', tournamentsRouter);
 
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'crisco-api', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    service: 'crisco-api',
+    persistence: isRemoteDbEnabled() ? 'postgres-snapshot' : 'local-sqlite',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 const server = http.createServer(app);
@@ -112,4 +138,27 @@ setMatchBroadcaster((matchId, payload) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`CriSco API & WebSocket server listening on http://localhost:${PORT}`);
+});
+
+let shuttingDown = false;
+async function handleShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] Received ${signal}, flushing database snapshot...`);
+  try {
+    await closeDbPersistence();
+  } catch (err) {
+    console.error('[Server] Error flushing DB during shutdown:', err);
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+
+process.on('SIGTERM', () => {
+  void handleShutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  void handleShutdown('SIGINT');
 });

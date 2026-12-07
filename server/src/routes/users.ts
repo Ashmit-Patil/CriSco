@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { db } from '../db/database.js';
+import { db, flushDbBackup } from '../db/database.js';
 import {
   normalizeEmail,
   optionalAuth,
@@ -160,7 +160,7 @@ usersRouter.post('/notifications/:id/read', requireAuth, (req: AuthenticatedRequ
 });
 
 // Delete user profile completely while keeping match scorecards & match squads intact with their username
-usersRouter.delete('/me', requireAuth, (req: AuthenticatedRequest, res) => {
+usersRouter.delete('/me', requireAuth, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.userId;
   const existing = db.prepare(`SELECT id FROM users WHERE id = ?`).get(userId);
   if (!existing) {
@@ -189,6 +189,7 @@ usersRouter.delete('/me', requireAuth, (req: AuthenticatedRequest, res) => {
     // so match scorecards and squads continue displaying the exact same username.
     db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
     db.exec('COMMIT');
+    await flushDbBackup();
     res.json({ deleted: true });
   } catch (err: any) {
     db.exec('ROLLBACK');
