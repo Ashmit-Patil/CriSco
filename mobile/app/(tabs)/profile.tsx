@@ -19,6 +19,7 @@ import { useAuth } from '../../src/context/AuthContext';
 import { apiRequest } from '../../src/services/api';
 import { DatePickerField } from '../../src/components/DatePickerField';
 import { CricketEmblem } from '../../src/components/CriScoIcons';
+import { ConnectionsModal } from '../../src/components/ConnectionsModal';
 
 const BOWLING_STYLES = ['Fast', 'Medium Fast', 'Leg Break', 'Off Break', 'Slow Left-Arm Orthodox', 'None'];
 const PLAYING_ROLES = ['Batter', 'Bowler', 'Batting Allrounder', 'Bowling Allrounder', 'WK-Batter'];
@@ -32,6 +33,8 @@ export default function ProfileTab() {
   const [editing, setEditing] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [connModalOpen, setConnModalOpen] = useState(false);
+  const [connTab, setConnTab] = useState<'followers' | 'following'>('followers');
 
   // Edit fields
   const [name, setName] = useState('');
@@ -189,6 +192,33 @@ export default function ProfileTab() {
               <Text style={styles.editBtnText}>{editing ? 'Cancel' : 'Edit'}</Text>
             </TouchableOpacity>
           </View>
+
+          {/* Instagram-style Tappable Followers & Following Row */}
+          {profileData?.connections && (
+            <View style={styles.socialStrip}>
+              <TouchableOpacity
+                style={styles.socialCell}
+                onPress={() => {
+                  setConnTab('followers');
+                  setConnModalOpen(true);
+                }}
+              >
+                <Text style={styles.socialNum}>{profileData.connections.followersCount}</Text>
+                <Text style={styles.socialLbl}>Followers</Text>
+              </TouchableOpacity>
+              <View style={styles.socialDivider} />
+              <TouchableOpacity
+                style={styles.socialCell}
+                onPress={() => {
+                  setConnTab('following');
+                  setConnModalOpen(true);
+                }}
+              >
+                <Text style={styles.socialNum}>{profileData.connections.followingCount}</Text>
+                <Text style={styles.socialLbl}>Following</Text>
+              </TouchableOpacity>
+            </View>
+          )}
 
           {/* Permission Preference */}
           <View style={styles.settingRow}>
@@ -369,13 +399,33 @@ export default function ProfileTab() {
         {/* Connections */}
         {profileData?.connections && (
           <View style={styles.card}>
-            <Text style={styles.sectionTitle}>
-              Connections ({profileData.connections.followersCount} Followers • {profileData.connections.followingCount} Following)
-            </Text>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>Connections</Text>
+              <View style={{ flexDirection: 'row', gap: 12 }}>
+                <TouchableOpacity
+                  onPress={() => {
+                    setConnTab('followers');
+                    setConnModalOpen(true);
+                  }}
+                >
+                  <Text style={styles.connLink}>{profileData.connections.followersCount} Followers</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => {
+                    setConnTab('following');
+                    setConnModalOpen(true);
+                  }}
+                >
+                  <Text style={styles.connLink}>{profileData.connections.followingCount} Following</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
             {profileData.connections.following.length === 0 ? (
-              <Text style={styles.emptyInline}>Not following any players yet.</Text>
+              <Text style={styles.emptyInline}>
+                Tap Followers or Following above to browse player connections.
+              </Text>
             ) : (
-              profileData.connections.following.map((f: any) => (
+              profileData.connections.following.slice(0, 3).map((f: any) => (
                 <TouchableOpacity
                   key={f.id}
                   style={styles.teamLinkRow}
@@ -388,6 +438,17 @@ export default function ProfileTab() {
             )}
           </View>
         )}
+
+        <ConnectionsModal
+          visible={connModalOpen}
+          onClose={() => setConnModalOpen(false)}
+          playerName={user.name}
+          initialTab={connTab}
+          followers={profileData?.connections?.followers || []}
+          following={profileData?.connections?.following || []}
+          viewerFollowingIds={profileData?.viewerFollowingIds || []}
+          onChanged={loadData}
+        />
 
         {/* Notifications */}
         <View style={styles.card}>
@@ -579,4 +640,17 @@ const styles = StyleSheet.create({
   modalSub: { fontSize: 13, color: Colors.cbTextMuted, lineHeight: 19 },
   modalCancelBtn: { flex: 1, backgroundColor: '#E2E8F0', paddingVertical: 12, borderRadius: 10, alignItems: 'center' },
   modalConfirmDeleteBtn: { flex: 1, backgroundColor: '#DC2626', paddingVertical: 12, borderRadius: 10, alignItems: 'center' },
+  socialStrip: {
+    flexDirection: 'row',
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#F1F5F9',
+    alignItems: 'center',
+  },
+  socialCell: { flex: 1, alignItems: 'center' },
+  socialNum: { fontSize: 17, fontWeight: '900', color: Colors.cbHero },
+  socialLbl: { fontSize: 11.5, fontWeight: '700', color: Colors.cbTextMuted, marginTop: 1 },
+  socialDivider: { width: 1, height: 26, backgroundColor: Colors.cbBorder },
+  connLink: { fontSize: 12.5, fontWeight: '800', color: Colors.cbGreenDark },
 });

@@ -17,6 +17,7 @@ import { apiRequest, WS_BASE_URL } from '../../src/services/api';
 import { useAuth } from '../../src/context/AuthContext';
 import { PlayerLink, TeamLink } from '../../src/components/ClickableText';
 import { CricbuzzGraphs } from '../../src/components/CricbuzzGraphs';
+import { useResponsiveLayout } from '../../src/utils/responsive';
 
 type MatchTab = 'Info' | 'Live' | 'Scorecard' | 'Squads' | 'Overs' | 'Graphs';
 
@@ -24,6 +25,7 @@ export default function MatchCenterScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const { user } = useAuth();
+  const { bottomSafePadding } = useResponsiveLayout();
 
   const [data, setData] = useState<any>(null);
   const [tab, setTab] = useState<MatchTab>('Live');
@@ -216,7 +218,10 @@ export default function MatchCenterScreen() {
         </ScrollView>
       </View>
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: bottomSafePadding }]}
+      >
         {/* 1. INFO TAB */}
         {tab === 'Info' && (
           <View style={styles.card}>

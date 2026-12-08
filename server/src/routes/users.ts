@@ -33,6 +33,22 @@ usersRouter.get('/search', requireAuth, (req, res) => {
   res.json({ users: rows });
 });
 
+usersRouter.get('/lookup', requireAuth, (req, res) => {
+  const rawEmail = String(req.query.email || '').trim();
+  if (!rawEmail) {
+    res.json({ found: false, user: null });
+    return;
+  }
+  const norm = normalizeEmail(rawEmail);
+  const foundUser = db
+    .prepare(
+      `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location
+       FROM users WHERE LOWER(email) = LOWER(?)`
+    )
+    .get(norm) as any;
+  res.json({ found: Boolean(foundUser), user: foundUser || null });
+});
+
 usersRouter.get('/profile/:playerKey', optionalAuth, (req: AuthenticatedRequest, res) => {
   const playerKey = decodeURIComponent(String(req.params.playerKey));
   const data = computePlayerProfile(playerKey);
@@ -41,13 +57,17 @@ usersRouter.get('/profile/:playerKey', optionalAuth, (req: AuthenticatedRequest,
     return;
   }
   let isFollowing = false;
-  if (req.user && data.profile.userId && req.user.userId !== data.profile.userId) {
-    const row = db
-      .prepare(`SELECT 1 FROM connections WHERE follower_id = ? AND following_id = ?`)
-      .get(req.user.userId, data.profile.userId);
-    isFollowing = Boolean(row);
+  let viewerFollowingIds: string[] = [];
+  if (req.user) {
+    const fRows = db
+      .prepare(`SELECT following_id FROM connections WHERE follower_id = ?`)
+      .all(req.user.userId) as { following_id: string }[];
+    viewerFollowingIds = fRows.map((r) => r.following_id);
+    if (data.profile.userId && req.user.userId !== data.profile.userId) {
+      isFollowing = viewerFollowingIds.includes(data.profile.userId);
+    }
   }
-  res.json({ ...data, isFollowing });
+  res.json({ ...data, isFollowing, viewerFollowingIds });
 });
 
 const updateProfileSchema = z.object({

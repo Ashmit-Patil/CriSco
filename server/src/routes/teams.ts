@@ -12,15 +12,30 @@ import { getFullMatchState } from '../utils/cricketEngine.js';
 
 export const teamsRouter = Router();
 
-function canManageTeam(teamId: string, userId: string): boolean {
-  const team = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(teamId) as any;
-  if (!team) return false;
+function isTeamCaptainOrHost(team: any, userId?: string | null): boolean {
+  if (!team || !userId) return false;
   if (team.created_by === userId) return true;
   if (team.captain_key === `user:${userId}`) return true;
   const cap = db
     .prepare(`SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? AND is_captain = 1`)
-    .get(teamId, userId);
-  if (cap) return true;
+    .get(team.id, userId);
+  return Boolean(cap);
+}
+
+function sanitizeTeamForViewer(team: any, viewerId?: string | null) {
+  const isHostOrCaptain = isTeamCaptainOrHost(team, viewerId);
+  if (isHostOrCaptain) return team;
+  return {
+    ...team,
+    invite_code: '',
+    captain_invite_code: '',
+  };
+}
+
+function canManageTeam(teamId: string, userId: string): boolean {
+  const team = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(teamId) as any;
+  if (!team) return false;
+  if (isTeamCaptainOrHost(team, userId)) return true;
   // Also allow if user is host/scorer of an active match involving this team
   const matchRole = db
     .prepare(
@@ -30,7 +45,7 @@ function canManageTeam(teamId: string, userId: string): boolean {
   return Boolean(matchRole);
 }
 
-teamsRouter.get('/', optionalAuth, (req, res) => {
+teamsRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
   const q = String(req.query.q || '').trim();
   const baseSelect = `
     SELECT t.*,
@@ -45,7 +60,8 @@ teamsRouter.get('/', optionalAuth, (req, res) => {
         )
         .all(`%${q}%`, `%${q}%`, `%${q}%`) as any[])
     : (db.prepare(`${baseSelect} ORDER BY t.created_at DESC`).all() as any[]);
-  res.json({ teams: rows });
+  const viewerId = req.user?.userId || null;
+  res.json({ teams: rows.map((t) => sanitizeTeamForViewer(t, viewerId)) });
 });
 
 teamsRouter.get('/lookup/:inviteCode', optionalAuth, (req, res) => {
@@ -67,7 +83,7 @@ teamsRouter.get('/lookup/:inviteCode', optionalAuth, (req, res) => {
     team.captain_invite_code && team.captain_invite_code.toUpperCase() === code
       ? 'captain'
       : 'player';
-  res.json({ team, role });
+  res.json({ team: sanitizeTeamForViewer(team, null), role });
 });
 
 const createTeamSchema = z.object({
@@ -177,7 +193,7 @@ teamsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
   res.status(201).json({ team });
 });
 
-teamsRouter.get('/:id', optionalAuth, (req, res) => {
+teamsRouter.get('/:id', optionalAuth, (req: AuthenticatedRequest, res) => {
   const id = String(req.params.id);
   const team = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(id) as any;
   if (!team) {
@@ -185,12 +201,17 @@ teamsRouter.get('/:id', optionalAuth, (req, res) => {
     return;
   }
 
+  const viewerId = req.user?.userId || null;
+  const isHostOrCaptain = isTeamCaptainOrHost(team, viewerId);
+  const canManageRoster = Boolean(viewerId && canManageTeam(id, viewerId));
+
   const members = db
     .prepare(`SELECT * FROM team_members WHERE team_id = ? ORDER BY is_captain DESC, display_name ASC`)
     .all(id) as any[];
 
   const formattedMembers = members.map((m) => ({
     ...m,
+    isRegistered: Boolean(m.user_id),
     playerKey: m.user_id ? `user:${m.user_id}` : `member:${m.id}`,
     formattedName: m.status !== 'active' ? `#${m.display_name.replace(/^#/, '')}` : m.display_name,
   }));
@@ -239,10 +260,15 @@ teamsRouter.get('/:id', optionalAuth, (req, res) => {
   }
 
   res.json({
-    team,
+    team: sanitizeTeamForViewer(team, viewerId),
     members: formattedMembers,
     matches,
     stats: { played, won, lost, totalRuns },
+    permissions: {
+      isHostOrCaptain,
+      canShareLinks: isHostOrCaptain,
+      canManageRoster,
+    },
   });
 });
 
@@ -430,7 +456,103 @@ teamsRouter.post('/join/:inviteCode', requireAuth, (req: AuthenticatedRequest, r
       new Date().toISOString()
     );
   }
-  res.json({ team, role: asCaptain ? 'captain' : 'player' });
+  res.json({
+    team: sanitizeTeamForViewer(team, user.id),
+    role: asCaptain ? 'captain' : 'player',
+  });
+});
+
+const updateMemberSchema = z.object({
+  display_name: z.string().min(1).max(80).optional(),
+  batting_hand: z.enum(['right', 'left']).optional(),
+  bowling_arm: z.enum(['right', 'left']).optional(),
+  bowling_style: z.string().max(50).optional(),
+  playing_role: z.string().max(50).optional(),
+});
+
+teamsRouter.patch('/:id/members/:memberId', requireAuth, (req: AuthenticatedRequest, res) => {
+  const teamId = String(req.params.id);
+  const memberId = String(req.params.memberId);
+  if (!canManageTeam(teamId, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host, scorer, or team captain can edit player roles' });
+    return;
+  }
+
+  const member = db
+    .prepare(`SELECT * FROM team_members WHERE id = ? AND team_id = ?`)
+    .get(memberId, teamId) as any;
+  if (!member) {
+    res.status(404).json({ error: 'Team member not found' });
+    return;
+  }
+
+  if (member.user_id) {
+    res.status(403).json({
+      error: 'Registered players have frozen roles managed from their own profile.',
+    });
+    return;
+  }
+
+  const parsed = updateMemberSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid player role details' });
+    return;
+  }
+
+  const d = parsed.data;
+  const nextName = d.display_name?.trim() || member.display_name;
+  const nextBat = d.batting_hand ?? member.batting_hand;
+  const nextBowlArm = d.bowling_arm ?? member.bowling_arm;
+  const nextBowlStyle = d.bowling_style ?? member.bowling_style;
+  const nextRole = d.playing_role ?? member.playing_role;
+
+  db.prepare(
+    `UPDATE team_members
+     SET display_name = ?, batting_hand = ?, bowling_arm = ?, bowling_style = ?, playing_role = ?
+     WHERE id = ? AND team_id = ?`
+  ).run(nextName, nextBat, nextBowlArm, nextBowlStyle, nextRole, memberId, teamId);
+
+  // Sync guest role into upcoming/live match squads if already copied
+  db.prepare(
+    `UPDATE match_squads
+     SET display_name = ?, batting_hand = ?, bowling_arm = ?, bowling_style = ?, playing_role = ?
+     WHERE team_id = ? AND player_key = ?`
+  ).run(nextName, nextBat, nextBowlArm, nextBowlStyle, nextRole, teamId, `member:${memberId}`);
+
+  const updated = db.prepare(`SELECT * FROM team_members WHERE id = ?`).get(memberId) as any;
+  res.json({ member: updated });
+});
+
+teamsRouter.delete('/:id/members/:memberId', requireAuth, (req: AuthenticatedRequest, res) => {
+  const teamId = String(req.params.id);
+  const memberId = String(req.params.memberId);
+  const team = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(teamId) as any;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found' });
+    return;
+  }
+
+  if (!isTeamCaptainOrHost(team, req.user!.userId)) {
+    res.status(403).json({ error: 'Only the team captain or host can remove players' });
+    return;
+  }
+
+  const member = db
+    .prepare(`SELECT * FROM team_members WHERE id = ? AND team_id = ?`)
+    .get(memberId, teamId) as any;
+  if (!member) {
+    res.status(404).json({ error: 'Team member not found' });
+    return;
+  }
+
+  const playerKey = member.user_id ? `user:${member.user_id}` : `member:${member.id}`;
+  db.prepare(`DELETE FROM team_members WHERE id = ? AND team_id = ?`).run(memberId, teamId);
+
+  if (member.is_captain === 1 || team.captain_key === playerKey) {
+    db.prepare(`UPDATE teams SET captain_key = '' WHERE id = ?`).run(teamId);
+  }
+
+  res.json({ removed: true, memberId });
 });
 
 teamsRouter.patch('/:id/captain', requireAuth, (req: AuthenticatedRequest, res) => {

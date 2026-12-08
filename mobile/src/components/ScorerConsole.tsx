@@ -10,6 +10,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '../theme/colors';
 import { OutfieldMapModal } from './OutfieldMap';
 
@@ -43,6 +44,7 @@ export function ScorerConsole({
   onStartToss,
 }: ScorerConsoleProps) {
   const match = matchData.match;
+  const insets = useSafeAreaInsets();
   const isPro = match.format === 'pro';
   const innings = matchData.innings || [];
   const inn1 = innings[0];
@@ -253,7 +255,10 @@ export function ScorerConsole({
   const latestOverBalls = currentInn?.oversSummary?.[0]?.balls || [];
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 32 }}>
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={{ paddingBottom: Math.max(insets.bottom + 24, 36) }}
+    >
       {/* TOP LIVE SCORE HUD */}
       <View style={styles.hudCard}>
         <View style={styles.hudRow}>

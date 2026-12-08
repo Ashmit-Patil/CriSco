@@ -33,6 +33,14 @@
         "android.permission.RECORD_AUDIO"
       ]
     },
+    "androidStatusBar": {
+      "backgroundColor": "#003839",
+      "barStyle": "light-content"
+    },
+    "androidNavigationBar": {
+      "backgroundColor": "#FFFFFF",
+      "barStyle": "dark-content"
+    },
     "web": {
       "bundler": "metro",
       "output": "single",

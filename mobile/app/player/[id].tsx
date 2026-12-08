@@ -5,12 +5,17 @@ import { Ionicons } from '@expo/vector-icons';
 import { cardElevation, Colors } from '../../src/theme/colors';
 import { apiRequest } from '../../src/services/api';
 import { useAuth } from '../../src/context/AuthContext';
+import { ConnectionsModal } from '../../src/components/ConnectionsModal';
+import { useResponsiveLayout } from '../../src/utils/responsive';
 
 export default function PlayerProfileScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const { user } = useAuth();
+  const { bottomSafePadding, horizontalPadding, contentMaxWidth } = useResponsiveLayout();
   const [data, setData] = useState<any>(null);
+  const [connModalOpen, setConnModalOpen] = useState(false);
+  const [connTab, setConnTab] = useState<'followers' | 'following'>('followers');
 
   const load = async () => {
     try {
@@ -56,8 +61,11 @@ export default function PlayerProfileScreen() {
   };
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: Colors.cbBg }} contentContainerStyle={styles.container}>
-      <View style={styles.centerColumn}>
+    <ScrollView
+      style={{ flex: 1, backgroundColor: Colors.cbBg }}
+      contentContainerStyle={{ padding: horizontalPadding, paddingBottom: bottomSafePadding }}
+    >
+      <View style={[styles.centerColumn, { maxWidth: contentMaxWidth }]}>
         {/* Player Hero Card */}
         <View style={styles.heroCard}>
           <View style={styles.avatarCircle}>
@@ -84,6 +92,33 @@ export default function PlayerProfileScreen() {
             </TouchableOpacity>
           )}
         </View>
+
+        {/* Instagram-style Tappable Followers & Following Strip */}
+        {p.isRegistered && (
+          <View style={styles.socialStrip}>
+            <TouchableOpacity
+              style={styles.socialCell}
+              onPress={() => {
+                setConnTab('followers');
+                setConnModalOpen(true);
+              }}
+            >
+              <Text style={styles.socialNum}>{data.connections.followersCount}</Text>
+              <Text style={styles.socialLbl}>Followers</Text>
+            </TouchableOpacity>
+            <View style={styles.socialDivider} />
+            <TouchableOpacity
+              style={styles.socialCell}
+              onPress={() => {
+                setConnTab('following');
+                setConnModalOpen(true);
+              }}
+            >
+              <Text style={styles.socialNum}>{data.connections.followingCount}</Text>
+              <Text style={styles.socialLbl}>Following</Text>
+            </TouchableOpacity>
+          </View>
+        )}
 
         {!p.isRegistered && (
           <View style={styles.unregBanner}>
@@ -162,13 +197,21 @@ export default function PlayerProfileScreen() {
         {/* Connections */}
         {p.isRegistered && (
           <View style={styles.card}>
-            <Text style={styles.sectionTitle}>
-              Connections ({data.connections.followersCount} Followers • {data.connections.followingCount} Following)
-            </Text>
+            <View style={styles.rowBetween}>
+              <Text style={styles.sectionTitle}>Connections</Text>
+              <TouchableOpacity
+                onPress={() => {
+                  setConnTab('followers');
+                  setConnModalOpen(true);
+                }}
+              >
+                <Text style={styles.seeAllLink}>View All →</Text>
+              </TouchableOpacity>
+            </View>
             {data.connections.followers.length === 0 ? (
               <Text style={styles.emptyInline}>No followers yet.</Text>
             ) : (
-              data.connections.followers.map((f: any) => (
+              data.connections.followers.slice(0, 3).map((f: any) => (
                 <TouchableOpacity
                   key={f.id}
                   style={styles.linkRow}
@@ -181,6 +224,17 @@ export default function PlayerProfileScreen() {
             )}
           </View>
         )}
+
+        <ConnectionsModal
+          visible={connModalOpen}
+          onClose={() => setConnModalOpen(false)}
+          playerName={p.formattedName}
+          initialTab={connTab}
+          followers={data.connections?.followers || []}
+          following={data.connections?.following || []}
+          viewerFollowingIds={data.viewerFollowingIds || []}
+          onChanged={load}
+        />
 
         {/* Previous Matches */}
         <View style={styles.card}>
@@ -291,4 +345,20 @@ const styles = StyleSheet.create({
   linkText: { color: Colors.cbLinkBlue, fontWeight: '700', fontSize: 13.5 },
   matchRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' },
   matchTitle: { fontSize: 13.5, fontWeight: '700', color: Colors.cbText },
+  socialStrip: {
+    flexDirection: 'row',
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    paddingVertical: 11,
+    alignItems: 'center',
+    ...cardElevation,
+  },
+  socialCell: { flex: 1, alignItems: 'center' },
+  socialNum: { fontSize: 17, fontWeight: '900', color: Colors.cbHero },
+  socialLbl: { fontSize: 11.5, fontWeight: '700', color: Colors.cbTextMuted, marginTop: 1 },
+  socialDivider: { width: 1, height: 28, backgroundColor: Colors.cbBorder },
+  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 },
+  seeAllLink: { fontSize: 12.5, fontWeight: '800', color: Colors.cbGreenDark },
 });
