@@ -95,14 +95,26 @@ export default function MatchCenterScreen() {
   const m = data.match;
   const inn1 = data.innings?.[0] || null;
   const inn2 = data.innings?.[1] || null;
+  const allDisplayInnings = [...(data.innings || []), ...(data.superOvers || [])];
   const isHost = user?.id === m.host_id;
   const isScorer = user?.id === m.host_id || user?.id === m.scorer_id;
   const crease = data.liveCrease;
 
+  const formatInnLabel = (inn: any, idx: number) => {
+    if (inn.inningsNumber >= 101) {
+      const soNum = Math.ceil((inn.inningsNumber - 100) / 2);
+      return `${inn.battingTeamShort} (SO${soNum})`;
+    }
+    const ord = ['1st Inn', '2nd Inn', '3rd Inn', '4th Inn'][idx] || `Inn ${idx + 1}`;
+    return `${inn.battingTeamShort} (${ord})`;
+  };
+
   const getTeamScoreText = (team: any) => {
-    const found = (data.innings || []).find((i: any) => i.battingTeamId === team.id);
-    if (!found) return m.status === 'upcoming' ? 'Scheduled' : 'Yet to bat';
-    return `${found.totalRuns}/${found.wickets} (${found.overs})`;
+    const teamInns = (data.innings || []).filter((i: any) => i.battingTeamId === team.id);
+    if (teamInns.length === 0) return m.status === 'upcoming' ? 'Scheduled' : 'Yet to bat';
+    return teamInns
+      .map((i: any) => `${i.totalRuns}/${i.wickets} (${i.overs})`)
+      .join(' & ');
   };
 
   const momObj = (data.mvp || []).find((x: any) => x.playerKey === m.mom_player_key) || data.mvp?.[0];
@@ -153,8 +165,8 @@ export default function MatchCenterScreen() {
   };
 
   const tabs: MatchTab[] = ['Info', 'Live', 'Scorecard', 'Squads', 'Overs', 'Graphs'];
-  const activeScorecardInn = data.innings?.[scorecardInnIdx] || inn1;
-  const activeOversInn = data.innings?.[oversInnIdx] || inn1;
+  const activeScorecardInn = allDisplayInnings[scorecardInnIdx] || inn1;
+  const activeOversInn = allDisplayInnings[oversInnIdx] || inn1;
 
   return (
     <View style={{ flex: 1, backgroundColor: Colors.cbBg }}>
@@ -237,7 +249,10 @@ export default function MatchCenterScreen() {
                 </TouchableOpacity>
               </View>
             ) : null}
-            <InfoRow label="Format" value={`${m.format.toUpperCase()} (${m.overs_per_innings} Overs)`} />
+            <InfoRow
+              label="Format"
+              value={`${m.format.toUpperCase()} • ${m.match_type === 'test' ? 'Test (2 Inn/Side)' : `${m.overs_per_innings} Overs`}${m.compulsoryChase ? ' • Compulsory Chase' : ''}`}
+            />
             <InfoRow label="Date" value={m.match_date} />
             <InfoRow label="Time" value={m.match_time} />
             <InfoRow
@@ -297,9 +312,23 @@ export default function MatchCenterScreen() {
               </View>
               {m.status === 'live' && data.target ? (
                 <Text style={styles.targetText}>
-                  Target: {data.target} • Need {Math.max(0, data.target - (inn2?.totalRuns || 0))} runs
+                  Target: {data.target} • Need{' '}
+                  {Math.max(
+                    0,
+                    data.target -
+                      ((allDisplayInnings.find((x: any) => x.inningsNumber === m.current_innings)?.totalRuns) || 0)
+                  )}{' '}
+                  runs
                 </Text>
               ) : null}
+              {(data.superOvers || []).length > 0 && (
+                <Text style={{ color: '#FDE68A', fontSize: 12, fontWeight: '800', marginTop: 6 }}>
+                  Super Over:{' '}
+                  {(data.superOvers || [])
+                    .map((so: any) => `${so.battingTeamShort} ${so.totalRuns}/${so.wickets} (${so.overs})`)
+                    .join(' vs ')}
+                </Text>
+              )}
             </View>
 
             {/* Player of the Match & Man of Tournament (if completed) */}
@@ -443,16 +472,16 @@ export default function MatchCenterScreen() {
         {/* 3. SCORECARD TAB */}
         {tab === 'Scorecard' && (
           <>
-            {data.innings?.length > 0 && (
+            {allDisplayInnings.length > 0 && (
               <View style={styles.pillSwitchRow}>
-                {data.innings.map((inn: any, idx: number) => (
+                {allDisplayInnings.map((inn: any, idx: number) => (
                   <TouchableOpacity
                     key={inn.inningsNumber}
                     style={[styles.innPill, scorecardInnIdx === idx && styles.innPillActive]}
                     onPress={() => setScorecardInnIdx(idx)}
                   >
                     <Text style={[styles.innPillText, scorecardInnIdx === idx && styles.innPillTextActive]}>
-                      {inn.battingTeamShort} ({idx === 0 ? '1st Inn' : '2nd Inn'})
+                      {formatInnLabel(inn, idx)}
                     </Text>
                   </TouchableOpacity>
                 ))}
@@ -704,16 +733,16 @@ export default function MatchCenterScreen() {
         {/* 5. OVERS TAB */}
         {tab === 'Overs' && (
           <>
-            {data.innings?.length > 0 && (
+            {allDisplayInnings.length > 0 && (
               <View style={styles.pillSwitchRow}>
-                {data.innings.map((inn: any, idx: number) => (
+                {allDisplayInnings.map((inn: any, idx: number) => (
                   <TouchableOpacity
                     key={inn.inningsNumber}
                     style={[styles.innPill, oversInnIdx === idx && styles.innPillActive]}
                     onPress={() => setOversInnIdx(idx)}
                   >
                     <Text style={[styles.innPillText, oversInnIdx === idx && styles.innPillTextActive]}>
-                      {inn.battingTeamShort} ({idx === 0 ? '1st Inn' : '2nd Inn'})
+                      {formatInnLabel(inn, idx)}
                     </Text>
                   </TouchableOpacity>
                 ))}

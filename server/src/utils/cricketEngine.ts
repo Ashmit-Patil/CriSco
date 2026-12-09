@@ -277,7 +277,8 @@ export function computeInnings(
   battingTeam: any,
   bowlingTeam: any,
   squads: SquadPlayer[],
-  balls: BallRow[]
+  balls: BallRow[],
+  includeSuperOver = false
 ): InningsComputed {
   const playerMap = new Map<string, SquadPlayer>();
   for (const s of squads) {
@@ -384,7 +385,7 @@ export function computeInnings(
   const enrichedBalls: InningsComputed['balls'] = [];
 
   for (const b of balls) {
-    if (b.is_super_over === 1) continue; // Super over excluded from main innings stats
+    if (Boolean(b.is_super_over === 1) !== includeSuperOver) continue;
     const striker = ensureBatter(b.striker_key);
     const nonStriker = ensureBatter(b.non_striker_key);
     const bowler = ensureBowler(b.bowler_key);
@@ -990,16 +991,32 @@ export function getFullMatchState(matchId: string) {
     .all(matchId) as unknown as BallRow[];
 
   const inningsList: InningsComputed[] = [];
+  const superOverList: InningsComputed[] = [];
   for (const st of inningsStates) {
     const batTeam = st.batting_team_id === teamA.id ? teamA : teamB;
     const bowlTeam = st.bowling_team_id === teamA.id ? teamA : teamB;
     const innBalls = allBalls.filter((b) => b.innings_number === st.innings_number);
-    inningsList.push(computeInnings(match, st.innings_number, batTeam, bowlTeam, squads, innBalls));
+    const isSuper = Boolean(st.is_super_over) || st.innings_number >= 101;
+    const computed = computeInnings(
+      match,
+      st.innings_number,
+      batTeam,
+      bowlTeam,
+      squads,
+      innBalls,
+      isSuper
+    );
+    if (isSuper) {
+      superOverList.push(computed);
+    } else {
+      inningsList.push(computed);
+    }
   }
 
+  const allComputedInnings = [...inningsList, ...superOverList];
   const activeState = inningsStates.find((s) => s.innings_number === match.current_innings) || null;
   const currentInningsComputed =
-    inningsList.find((i) => i.inningsNumber === match.current_innings) || null;
+    allComputedInnings.find((i) => i.inningsNumber === match.current_innings) || null;
 
   // Build active crease snapshot for Live & Scorer views
   let liveCrease: any = null;
@@ -1048,10 +1065,62 @@ export function getFullMatchState(matchId: string) {
 
   const graphs = computeGraphs(inningsList, match.overs_per_innings);
 
-  const target =
-    inningsList.length >= 2 || (match.current_innings === 2 && inningsList[0])
-      ? inningsList[0].totalRuns + 1
-      : null;
+  const isTestMatch = match.match_type === 'test';
+  const mainStates = inningsStates.filter((s) => !s.is_super_over && s.innings_number < 101);
+
+  let target: number | null = null;
+  if (match.current_innings >= 101 && superOverList.length >= 2) {
+    // Even super over innings (102, 104...) chases the immediately preceding odd SO innings (101, 103...)
+    if (match.current_innings % 2 === 0) {
+      const prevSo = superOverList.find((i) => i.inningsNumber === match.current_innings - 1);
+      if (prevSo) target = prevSo.totalRuns + 1;
+    }
+  } else if (!isTestMatch) {
+    if (inningsList.length >= 2 || (match.current_innings === 2 && inningsList[0])) {
+      target = inningsList[0].totalRuns + 1;
+    }
+  } else if (match.current_innings === 4 && currentInningsComputed) {
+    const bat4Id = currentInningsComputed.battingTeamId;
+    const bowl4Id = currentInningsComputed.bowlingTeamId;
+    const batPrev = inningsList
+      .filter((i) => i.inningsNumber < 4 && i.battingTeamId === bat4Id)
+      .reduce((acc, i) => acc + i.totalRuns, 0);
+    const oppTotal = inningsList
+      .filter((i) => i.inningsNumber < 4 && i.battingTeamId === bowl4Id)
+      .reduce((acc, i) => acc + i.totalRuns, 0);
+    target = Math.max(1, oppTotal - batPrev + 1);
+  }
+
+  let testSummary: any = null;
+  if (isTestMatch) {
+    const teamATotal = inningsList
+      .filter((i) => i.battingTeamId === teamA.id)
+      .reduce((s, i) => s + i.totalRuns, 0);
+    const teamBTotal = inningsList
+      .filter((i) => i.battingTeamId === teamB.id)
+      .reduce((s, i) => s + i.totalRuns, 0);
+    const leadAfterInn2 =
+      inningsList.length >= 2 ? inningsList[0].totalRuns - inningsList[1].totalRuns : 0;
+    const threshold = Number(match.follow_on_threshold ?? 200);
+    const awaitingInnings3Decision =
+      mainStates.length === 2 &&
+      Boolean(mainStates[1]?.is_completed) &&
+      match.status === 'live';
+    const canEnforceFollowOn =
+      awaitingInnings3Decision &&
+      leadAfterInn2 > 0 &&
+      leadAfterInn2 >= threshold;
+
+    testSummary = {
+      teamATotal,
+      teamBTotal,
+      leadAfterInn2,
+      followOnThreshold: threshold,
+      followOnEnforced: Boolean(match.follow_on_enforced),
+      awaitingInnings3Decision,
+      canEnforceFollowOn,
+    };
+  }
 
   return {
     match: {
@@ -1061,6 +1130,7 @@ export function getFullMatchState(matchId: string) {
       scorerEmail: scorerUser?.email || '',
       seriesName: tournament?.name || '',
       seriesType: tournament?.type || '',
+      compulsoryChase: Boolean(match.compulsory_chase || tournament?.compulsory_chase),
     },
     teamA,
     teamB,
@@ -1069,9 +1139,11 @@ export function getFullMatchState(matchId: string) {
       formattedName: formatPlayerLabel(s),
     })),
     innings: inningsList,
+    superOvers: superOverList,
     inningsStates,
     liveCrease,
     target,
+    testSummary,
     mvp: mvpList,
     graphs,
   };
@@ -1105,9 +1177,16 @@ export function computeNextStrike(params: {
   }
 
   const oddRuns = runningRuns % 2 === 1;
-  // Half criss means batters crossed halfway when ball ended / wicket fell:
-  // Effectively flips whether they swapped ends on that ball!
-  const shouldSwapForRun = params.halfCriss ? !oddRuns : oddRuns;
+  // ICC Law 18.11 (2022): For caught/bowled/lbw/stumped/hit_wicket, batters do NOT swap for crossing;
+  // crossing only determines strike on non-wicket balls, run-outs, or retired hurt/declared.
+  const canCrossForRun =
+    !params.isWicket ||
+    params.wicketType === 'none' ||
+    params.wicketType === 'run_out' ||
+    params.wicketType === 'retired_hurt' ||
+    params.wicketType === 'retired_declared';
+
+  const shouldSwapForRun = canCrossForRun && (params.halfCriss ? !oddRuns : oddRuns);
   if (shouldSwapForRun && s && ns) {
     [s, ns] = [ns, s];
   }
@@ -1123,8 +1202,10 @@ export function computeNextStrike(params: {
     }
   }
 
+  // ICC Law 18: At the end of every over, batters swap ends — including when a wicket fell on ball 6!
+  // Only skip end-of-over swap in Gully 1-batter solo mode when no wicket fell and there is no partner.
   const overEnded = params.isLegal && params.currentLegalBallsInOver + 1 >= 6;
-  if (overEnded && s && ns) {
+  if (overEnded && ((s && ns) || params.isWicket)) {
     [s, ns] = [ns, s];
   }
 

@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, View } from 'react-native';
-import { useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { apiRequest, WS_BASE_URL } from '../../src/services/api';
 import { ScorerConsole } from '../../src/components/ScorerConsole';
 import { Colors } from '../../src/theme/colors';
 
 export default function ScorerScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
+  const router = useRouter();
   const [data, setData] = useState<any>(null);
 
   const load = async () => {
@@ -117,6 +118,42 @@ export default function ScorerScreen() {
         });
         setData(res);
       }}
+      onSaveSquadMember={async (payload) => {
+        const res = await apiRequest(`/api/matches/${id}/squad`, {
+          method: 'POST',
+          body: payload,
+        });
+        setData(res);
+      }}
+      onRemoveSquadMember={async (teamId, playerKey) => {
+        const res = await apiRequest(
+          `/api/matches/${id}/squad/${encodeURIComponent(playerKey)}?teamId=${encodeURIComponent(teamId)}`,
+          { method: 'DELETE' }
+        );
+        setData(res);
+      }}
+      onFollowOnDecision={async (enforce) => {
+        const res = await apiRequest(`/api/matches/${id}/follow-on`, {
+          method: 'POST',
+          body: { enforce },
+        });
+        setData(res);
+      }}
+      onResolveTie={async (decision) => {
+        const res = await apiRequest(`/api/matches/${id}/resolve-tie`, {
+          method: 'POST',
+          body: { decision },
+        });
+        setData(res);
+      }}
+      onFinishResult={async (outcome) => {
+        const res = await apiRequest(`/api/matches/${id}/finish-result`, {
+          method: 'POST',
+          body: { outcome },
+        });
+        setData(res);
+      }}
+      onOpenMatchCenter={() => router.push(`/match/${id}`)}
       onTransferScorer={async (email) => {
         try {
           const res = await apiRequest(`/api/matches/${id}/transfer-scorer`, {

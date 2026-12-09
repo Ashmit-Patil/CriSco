@@ -10,6 +10,7 @@ export interface PointsTableRow {
   won: number;
   lost: number;
   tied: number;
+  drawn: number;
   nr: number;
   points: number;
   runsFor: number;
@@ -53,6 +54,7 @@ export function computeTournamentDetails(tournamentId: string) {
       won: 0,
       lost: 0,
       tied: 0,
+      drawn: 0,
       nr: 0,
       points: 0,
       runsFor: 0,
@@ -156,15 +158,13 @@ export function computeTournamentDetails(tournamentId: string) {
 
     // Points table updates only for completed matches
     if (m.status === 'completed') {
-      const inn1 = full.innings[0];
-      const inn2 = full.innings[1];
-
       const rowA = pointsMap.get(m.team_a_id);
       const rowB = pointsMap.get(m.team_b_id);
       if (rowA && rowB) {
         rowA.played += 1;
         rowB.played += 1;
 
+        const rText = (m.result_text || '').toLowerCase();
         if (m.winner_team_id === m.team_a_id) {
           rowA.won += 1;
           rowA.points += tournament.points_win;
@@ -175,7 +175,13 @@ export function computeTournamentDetails(tournamentId: string) {
           rowB.points += tournament.points_win;
           rowA.lost += 1;
           rowA.points += tournament.points_loss;
-        } else if (m.result_text?.toLowerCase().includes('tie')) {
+        } else if (rText.includes('draw')) {
+          const drawPts = tournament.points_draw ?? 1;
+          rowA.drawn += 1;
+          rowB.drawn += 1;
+          rowA.points += drawPts;
+          rowB.points += drawPts;
+        } else if (rText.includes('tie')) {
           rowA.tied += 1;
           rowB.tied += 1;
           rowA.points += tournament.points_tie;
@@ -187,13 +193,13 @@ export function computeTournamentDetails(tournamentId: string) {
           rowB.points += tournament.points_nr;
         }
 
-        // NRR calculation: all-out team counts full scheduled overs
-        for (const inn of [inn1, inn2]) {
+        // NRR calculation: all-out limited-overs team counts full scheduled overs
+        for (const inn of full.innings) {
           if (!inn) continue;
           const batRow = pointsMap.get(inn.battingTeamId);
           const bowlRow = pointsMap.get(inn.bowlingTeamId);
           const effectiveOvers =
-            inn.wickets >= 10 ? m.overs_per_innings : inn.legalBalls / 6;
+            m.match_type !== 'test' && inn.wickets >= 10 ? m.overs_per_innings : inn.legalBalls / 6;
           if (batRow) {
             batRow.runsFor += inn.totalRuns;
             batRow.oversFacedDec += effectiveOvers;

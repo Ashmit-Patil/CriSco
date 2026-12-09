@@ -59,6 +59,20 @@ function copyTeamToMatchSquad(matchId: string, teamId: string): void {
   });
 }
 
+function getAllOutWicketLimit(match: any, battingTeamId: string, squads: any[], isSuperOver = false): number {
+  if (isSuperOver || match.current_innings >= 101) return 2;
+  const activeCount = squads.filter(
+    (s) =>
+      s.team_id === battingTeamId &&
+      (s.squad_role === 'playing_xi' ||
+        ((s.squad_role === 'impact' || s.squad_role === 'sub') && s.entered_as_impact === 1))
+  ).length;
+  if (match.format === 'gully') {
+    return activeCount >= 1 ? Math.min(10, activeCount) : 10;
+  }
+  return activeCount >= 2 ? Math.min(10, activeCount - 1) : 10;
+}
+
 function replayInningsCrease(matchId: string, inningsNumber: number) {
   const st = db
     .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = ?`)
@@ -110,22 +124,81 @@ function replayInningsCrease(matchId: string, inningsNumber: number) {
   );
 }
 
-function finalizeMatchResult(matchId: string) {
+function finalizeMatchResult(
+  matchId: string,
+  override?: { winnerId?: string; resultText?: string; forceDeclareTie?: boolean }
+) {
   const full = getFullMatchState(matchId);
-  if (!full || full.innings.length < 2) return;
-
-  const inn1 = full.innings[0];
-  const inn2 = full.innings[1];
+  if (!full) return;
 
   let winnerId = '';
   let resultText = 'Match Tied';
-  if (inn1.totalRuns > inn2.totalRuns) {
-    winnerId = inn1.battingTeamId;
-    resultText = `${inn1.battingTeamName} won by ${inn1.totalRuns - inn2.totalRuns} runs`;
-  } else if (inn2.totalRuns > inn1.totalRuns) {
-    winnerId = inn2.battingTeamId;
-    const wicketsLeft = Math.max(1, 10 - inn2.wickets);
-    resultText = `${inn2.battingTeamName} won by ${wicketsLeft} wicket${wicketsLeft > 1 ? 's' : ''}`;
+
+  if (override?.resultText) {
+    winnerId = override.winnerId || '';
+    resultText = override.resultText;
+  } else if (full.match.match_type === 'test') {
+    const teamAId = full.teamA.id;
+    const teamBId = full.teamB.id;
+    const innByTeam = (tid: string) => full.innings.filter((i) => i.battingTeamId === tid);
+    const totalA = innByTeam(teamAId).reduce((s, i) => s + i.totalRuns, 0);
+    const totalB = innByTeam(teamBId).reduce((s, i) => s + i.totalRuns, 0);
+
+    if (full.innings.length === 3) {
+      const inn3 = full.innings[2];
+      const twoInnTeamId = innByTeam(teamAId).length === 2 ? teamAId : teamBId;
+      const oneInnTeamId = twoInnTeamId === teamAId ? teamBId : teamAId;
+      const twoTotal = twoInnTeamId === teamAId ? totalA : totalB;
+      const oneTotal = oneInnTeamId === teamAId ? totalA : totalB;
+      if (twoTotal < oneTotal) {
+        const winTeam = oneInnTeamId === teamAId ? full.teamA : full.teamB;
+        winnerId = winTeam.id;
+        resultText = `${winTeam.name} won by an innings and ${oneTotal - twoTotal} runs`;
+      } else {
+        return; // Needs 4th innings unless draw declared
+      }
+    } else if (full.innings.length >= 4) {
+      const inn4 = full.innings[3];
+      const chaseTotal = inn4.battingTeamId === teamAId ? totalA : totalB;
+      const defendTotal = inn4.battingTeamId === teamAId ? totalB : totalA;
+      if (chaseTotal > defendTotal) {
+        winnerId = inn4.battingTeamId;
+        const maxW = getAllOutWicketLimit(full.match, inn4.battingTeamId, full.squads);
+        const wLeft = Math.max(1, maxW - inn4.wickets);
+        resultText = `${inn4.battingTeamName} won by ${wLeft} wicket${wLeft > 1 ? 's' : ''}`;
+      } else if (defendTotal > chaseTotal) {
+        winnerId = inn4.bowlingTeamId;
+        resultText = `${inn4.bowlingTeamName} won by ${defendTotal - chaseTotal} runs`;
+      } else {
+        winnerId = '';
+        resultText = 'Test Match Tied';
+      }
+    } else {
+      return;
+    }
+  } else {
+    if (full.innings.length < 2) return;
+    const inn1 = full.innings[0];
+    const inn2 = full.innings[1];
+
+    if (inn1.totalRuns > inn2.totalRuns) {
+      winnerId = inn1.battingTeamId;
+      resultText = `${inn1.battingTeamName} won by ${inn1.totalRuns - inn2.totalRuns} runs`;
+    } else if (inn2.totalRuns > inn1.totalRuns) {
+      winnerId = inn2.battingTeamId;
+      const maxW = getAllOutWicketLimit(full.match, inn2.battingTeamId, full.squads);
+      const wicketsLeft = Math.max(1, maxW - inn2.wickets);
+      resultText = `${inn2.battingTeamName} won by ${wicketsLeft} wicket${wicketsLeft > 1 ? 's' : ''}`;
+    } else if (full.match.compulsoryChase) {
+      winnerId = inn1.battingTeamId;
+      resultText = `${inn1.battingTeamName} won (Compulsory Chase — scores level)`;
+    } else if (!override?.forceDeclareTie) {
+      db.prepare(`UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ?`).run(matchId);
+      db.prepare(
+        `UPDATE matches SET tie_decision_pending = 1, result_text = 'Match Tied — Play Super Over or Declare Tie' WHERE id = ?`
+      ).run(matchId);
+      return;
+    }
   }
 
   const momKey = full.mvp[0]?.playerKey || '';
@@ -136,7 +209,7 @@ function finalizeMatchResult(matchId: string) {
 
   db.prepare(`UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ?`).run(matchId);
   db.prepare(
-    `UPDATE matches SET status = 'completed', winner_team_id = ?, result_text = ?, mom_player_key = ?, best_batter_key = ?, best_bowler_key = ? WHERE id = ?`
+    `UPDATE matches SET status = 'completed', tie_decision_pending = 0, winner_team_id = ?, result_text = ?, mom_player_key = ?, best_batter_key = ?, best_bowler_key = ? WHERE id = ?`
   ).run(winnerId, resultText, momKey, bestBat, bestBowl, matchId);
 
   // If this match is a tournament final, compute & persist Man of the Tournament
@@ -202,6 +275,7 @@ matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
         id: mId,
         title: full!.match.title,
         format: full!.match.format,
+        matchType: full!.match.match_type || 'limited',
         oversPerInnings: full!.match.overs_per_innings,
         status: full!.match.status,
         venue: full!.match.venue,
@@ -278,7 +352,10 @@ const createMatchSchema = z.object({
   seriesName: z.string().max(100).optional(),
   matchesCount: z.number().int().min(1).max(15).default(1),
   format: z.enum(['pro', 'gully']).default('pro'),
+  matchType: z.enum(['limited', 'test']).default('limited'),
   oversPerInnings: z.number().int().min(1).max(90).default(20),
+  followOnThreshold: z.number().int().min(0).max(500).default(200),
+  compulsoryChase: z.boolean().default(false),
   teamAId: z.string().min(1),
   teamBId: z.string().min(1),
   venue: z.string().max(120).default('Local Cricket Ground'),
@@ -310,15 +387,32 @@ matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
 
   const now = new Date().toISOString();
   let tournamentId = d.tournamentId || null;
+  const parentTour = tournamentId
+    ? (db.prepare(`SELECT * FROM tournaments WHERE id = ?`).get(tournamentId) as any)
+    : null;
+  const resolvedMatchType =
+    d.format === 'pro' ? (parentTour?.match_type || d.matchType) : 'limited';
+  const resolvedCompulsoryChase = Boolean(d.compulsoryChase || parentTour?.compulsory_chase);
 
   // If Multi-Match Series (matchesCount > 1), automatically create a series container
   if (!tournamentId && d.matchesCount > 1) {
     tournamentId = `ser_${crypto.randomUUID().slice(0, 10)}`;
     const serName = d.seriesName?.trim() || `${teamA.short_name} vs ${teamB.short_name} Series`;
     db.prepare(
-      `INSERT INTO tournaments (id, host_id, name, type, format, overs_per_innings, start_date, venue, status, created_at)
-       VALUES (?, ?, ?, 'series', ?, ?, ?, ?, 'ongoing', ?)`
-    ).run(tournamentId, req.user!.userId, serName, d.format, d.oversPerInnings, d.matchDate, d.venue, now);
+      `INSERT INTO tournaments (id, host_id, name, type, format, match_type, overs_per_innings, start_date, venue, compulsory_chase, status, created_at)
+       VALUES (?, ?, ?, 'series', ?, ?, ?, ?, ?, ?, 'ongoing', ?)`
+    ).run(
+      tournamentId,
+      req.user!.userId,
+      serName,
+      d.format,
+      resolvedMatchType,
+      d.oversPerInnings,
+      d.matchDate,
+      d.venue,
+      resolvedCompulsoryChase ? 1 : 0,
+      now
+    );
 
     db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
       tournamentId,
@@ -338,8 +432,8 @@ matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
         ? `${teamA.name} vs ${teamB.name}, Match ${i}`
         : d.title?.trim() || `${teamA.name} vs ${teamB.name}`;
     db.prepare(
-      `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, overs_per_innings, team_a_id, team_b_id, venue, match_date, match_time, umpires, streaming_url, status, current_innings, is_final, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'upcoming', 1, ?, ?)`
+      `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, follow_on_threshold, compulsory_chase, team_a_id, team_b_id, venue, match_date, match_time, umpires, streaming_url, status, current_innings, is_final, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'upcoming', 1, ?, ?)`
     ).run(
       mId,
       req.user!.userId,
@@ -348,7 +442,10 @@ matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
       i,
       mTitle,
       d.format,
+      resolvedMatchType,
       d.oversPerInnings,
+      d.followOnThreshold,
+      resolvedCompulsoryChase ? 1 : 0,
       teamA.id,
       teamB.id,
       d.venue,
@@ -454,7 +551,21 @@ matchesRouter.post('/:id/squad', requireAuth, (req: AuthenticatedRequest, res) =
     res.status(404).json({ error: 'Match not found' });
     return;
   }
-  const { teamId, playerKey, squadRole, enteredAsImpact, isCaptain, isWk, displayName, battingHand, bowlingArm, bowlingStyle, playingRole } = req.body;
+  const {
+    teamId,
+    playerKey,
+    email,
+    squadRole,
+    enteredAsImpact,
+    isCaptain,
+    isWk,
+    displayName,
+    battingHand,
+    bowlingArm,
+    bowlingStyle,
+    playingRole,
+    addToTeam,
+  } = req.body;
 
   // Check host, scorer, or captain
   const isCap = db
@@ -465,44 +576,161 @@ matchesRouter.post('/:id/squad', requireAuth, (req: AuthenticatedRequest, res) =
     return;
   }
 
-  const existing = db
-    .prepare(`SELECT * FROM match_squads WHERE match_id = ? AND team_id = ? AND player_key = ?`)
-    .get(matchId, teamId, playerKey) as any;
+  let resolvedKey = playerKey || '';
+  const existing = resolvedKey
+    ? (db
+        .prepare(`SELECT * FROM match_squads WHERE match_id = ? AND team_id = ? AND player_key = ?`)
+        .get(matchId, teamId, resolvedKey) as any)
+    : null;
 
   if (existing) {
+    if (isCaptain) {
+      db.prepare(`UPDATE match_squads SET is_captain = 0 WHERE match_id = ? AND team_id = ?`).run(
+        matchId,
+        teamId
+      );
+    }
+    const allowGuestRoleEdit = existing.is_registered === 0;
     db.prepare(
       `UPDATE match_squads SET
-        squad_role = ?, entered_as_impact = ?, is_captain = ?, is_wk = ?
+        squad_role = ?, entered_as_impact = ?, is_captain = ?, is_wk = ?,
+        batting_hand = ?, bowling_arm = ?, bowling_style = ?, playing_role = ?
        WHERE id = ?`
     ).run(
       squadRole ?? existing.squad_role,
       enteredAsImpact !== undefined ? (enteredAsImpact ? 1 : 0) : existing.entered_as_impact,
       isCaptain !== undefined ? (isCaptain ? 1 : 0) : existing.is_captain,
       isWk !== undefined ? (isWk ? 1 : 0) : existing.is_wk,
+      allowGuestRoleEdit ? battingHand ?? existing.batting_hand : existing.batting_hand,
+      allowGuestRoleEdit ? bowlingArm ?? existing.bowling_arm : existing.bowling_arm,
+      allowGuestRoleEdit ? bowlingStyle ?? existing.bowling_style : existing.bowling_style,
+      allowGuestRoleEdit ? playingRole ?? existing.playing_role : existing.playing_role,
       existing.id
     );
   } else {
-    const newKey = playerKey || `member:unreg_${crypto.randomUUID().slice(0, 8)}`;
+    const normEmail = email ? normalizeEmail(String(email)) : '';
+    const regUser = normEmail
+      ? (db.prepare(`SELECT * FROM users WHERE LOWER(email) = LOWER(?)`).get(normEmail) as any)
+      : null;
+
+    let isReg = 0;
+    let isAccepted = 1;
+    let pName = String(displayName || normEmail || 'Player').trim();
+    let bHand = battingHand || 'right';
+    let bArm = bowlingArm || 'right';
+    let bStyle = bowlingStyle || 'Medium Fast';
+    let pRole = playingRole || 'Batter';
+    let memId = `unreg_${crypto.randomUUID().slice(0, 8)}`;
+
+    if (regUser) {
+      resolvedKey = `user:${regUser.id}`;
+      isReg = 1;
+      isAccepted = regUser.require_team_approval ? 0 : 1;
+      pName = regUser.name;
+      bHand = regUser.batting_hand;
+      bArm = regUser.bowling_arm;
+      bStyle = regUser.bowling_style;
+      pRole = regUser.playing_role;
+    } else {
+      resolvedKey = playerKey || `member:${memId}`;
+    }
+
+    if (addToTeam) {
+      const existingTm = regUser
+        ? db
+            .prepare(`SELECT id FROM team_members WHERE team_id = ? AND user_id = ?`)
+            .get(teamId, regUser.id)
+        : normEmail
+        ? db
+            .prepare(`SELECT id FROM team_members WHERE team_id = ? AND LOWER(email) = LOWER(?)`)
+            .get(teamId, normEmail)
+        : null;
+      if (!existingTm) {
+        const tmId = regUser ? `m_${crypto.randomUUID().slice(0, 10)}` : memId;
+        if (!regUser) resolvedKey = `member:${tmId}`;
+        db.prepare(
+          `INSERT INTO team_members (id, team_id, user_id, phone, email, display_name, status, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, added_by, created_at)
+           VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          tmId,
+          teamId,
+          regUser ? regUser.id : null,
+          normEmail,
+          pName,
+          regUser ? (regUser.require_team_approval ? 'pending' : 'active') : 'unregistered',
+          isCaptain ? 1 : 0,
+          isWk ? 1 : 0,
+          bHand,
+          bArm,
+          bStyle,
+          pRole,
+          req.user!.userId,
+          new Date().toISOString()
+        );
+      }
+    }
+
+    const curOrder =
+      ((db
+        .prepare(`SELECT COUNT(*) as c FROM match_squads WHERE match_id = ? AND team_id = ?`)
+        .get(matchId, teamId) as any)?.c || 0) + 1;
+
     db.prepare(
-      `INSERT INTO match_squads (id, match_id, team_id, player_key, display_name, is_registered, is_accepted, squad_role, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, entered_as_impact, batting_order)
-       VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 99)`
+      `INSERT OR REPLACE INTO match_squads (id, match_id, team_id, player_key, display_name, is_registered, is_accepted, squad_role, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, entered_as_impact, batting_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       `sq_${crypto.randomUUID().slice(0, 10)}`,
       matchId,
       teamId,
-      newKey,
-      displayName || 'Player',
+      resolvedKey,
+      pName,
+      isReg,
+      isAccepted,
       squadRole || 'playing_xi',
       isCaptain ? 1 : 0,
       isWk ? 1 : 0,
-      battingHand || 'right',
-      bowlingArm || 'right',
-      bowlingStyle || 'Medium Fast',
-      playingRole || 'Batter',
-      enteredAsImpact ? 1 : 0
+      bHand,
+      bArm,
+      bStyle,
+      pRole,
+      enteredAsImpact ? 1 : 0,
+      curOrder
     );
   }
 
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+matchesRouter.delete('/:id/squad/:playerKey', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const playerKey = decodeURIComponent(String(req.params.playerKey));
+  const teamId = String(req.query.teamId || '');
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match) {
+    res.status(404).json({ error: 'Match not found' });
+    return;
+  }
+  const isCap = teamId
+    ? db
+        .prepare(`SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ? AND is_captain = 1`)
+        .get(teamId, req.user!.userId)
+    : null;
+  if (!isScorerOrHost(match, req.user!.userId) && !isCap) {
+    res.status(403).json({ error: 'Only host, scorer, or team captain can update match squads' });
+    return;
+  }
+  if (teamId) {
+    db.prepare(
+      `DELETE FROM match_squads WHERE match_id = ? AND team_id = ? AND player_key = ?`
+    ).run(matchId, teamId, playerKey);
+  } else {
+    db.prepare(`DELETE FROM match_squads WHERE match_id = ? AND player_key = ?`).run(
+      matchId,
+      playerKey
+    );
+  }
   const full = getFullMatchState(matchId);
   broadcastMatchUpdate(matchId, full);
   res.json(full);
@@ -643,16 +871,19 @@ matchesRouter.post('/:id/balls', requireAuth, (req: AuthenticatedRequest, res) =
     return;
   }
 
+  const isSuperOverInnings = Boolean(st.is_super_over) || match.current_innings >= 101;
   const existingBalls = db
     .prepare(`SELECT * FROM balls WHERE match_id = ? AND innings_number = ? ORDER BY seq ASC`)
     .all(matchId, match.current_innings) as unknown as BallRow[];
 
-  const legalCount = existingBalls.filter((b) => b.is_legal === 1 && b.is_super_over === 0).length;
+  const legalCount = existingBalls.filter(
+    (b) => b.is_legal === 1 && Boolean(b.is_super_over === 1) === isSuperOverInnings
+  ).length;
   const overNumber = Math.floor(legalCount / 6);
   const legalInCurrentOver = legalCount % 6;
 
   const isLegal = d.extraType === 'wide' || d.extraType === 'noball' ? 0 : 1;
-  const ballInOver = isLegal ? legalInCurrentOver + 1 : legalInCurrentOver + 1;
+  const ballInOver = legalInCurrentOver + 1;
   const seq = existingBalls.length > 0 ? existingBalls[existingBalls.length - 1].seq + 1 : 1;
 
   // Calculate total runs & extras properly
@@ -736,7 +967,7 @@ matchesRouter.post('/:id/balls', requireAuth, (req: AuthenticatedRequest, res) =
     d.outfieldX,
     d.outfieldY,
     commentary,
-    d.isSuperOver ? 1 : 0,
+    isSuperOverInnings || d.isSuperOver ? 1 : 0,
     now
   );
 
@@ -777,23 +1008,80 @@ matchesRouter.post('/:id/balls', requireAuth, (req: AuthenticatedRequest, res) =
 
   // Auto-check innings end / match chase win
   let full = getFullMatchState(matchId)!;
-  const curInn = full.innings.find((i) => i.inningsNumber === match.current_innings);
+  const curInn = isSuperOverInnings
+    ? full.superOvers.find((i) => i.inningsNumber === match.current_innings)
+    : full.innings.find((i) => i.inningsNumber === match.current_innings);
   if (curInn) {
-    const maxBalls = match.overs_per_innings * 6;
-    if (match.current_innings === 2 && full.innings[0]) {
-      if (curInn.totalRuns > full.innings[0].totalRuns) {
-        finalizeMatchResult(matchId);
-        full = getFullMatchState(matchId)!;
-      } else if (curInn.legalBalls >= maxBalls || curInn.wickets >= 10) {
-        finalizeMatchResult(matchId);
+    const maxWickets = getAllOutWicketLimit(match, curInn.battingTeamId, full.squads, isSuperOverInnings);
+
+    if (isSuperOverInnings) {
+      // Super Over: 1 over (6 legal balls), 2 wickets
+      const isSecondHalfSO = match.current_innings % 2 === 0;
+      const firstHalfSO = isSecondHalfSO
+        ? full.superOvers.find((i) => i.inningsNumber === match.current_innings - 1)
+        : null;
+
+      if (isSecondHalfSO && firstHalfSO) {
+        if (curInn.totalRuns > firstHalfSO.totalRuns) {
+          finalizeMatchResult(matchId, {
+            winnerId: curInn.battingTeamId,
+            resultText: `${curInn.battingTeamName} won the Super Over`,
+          });
+          full = getFullMatchState(matchId)!;
+        } else if (curInn.legalBalls >= 6 || curInn.wickets >= maxWickets) {
+          if (curInn.totalRuns < firstHalfSO.totalRuns) {
+            finalizeMatchResult(matchId, {
+              winnerId: curInn.bowlingTeamId,
+              resultText: `${curInn.bowlingTeamName} won the Super Over`,
+            });
+          } else {
+            db.prepare(
+              `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = ?`
+            ).run(matchId, match.current_innings);
+            db.prepare(
+              `UPDATE matches SET tie_decision_pending = 1, result_text = 'Super Over Tied — Play Next Super Over or Declare Tie' WHERE id = ?`
+            ).run(matchId);
+          }
+          full = getFullMatchState(matchId)!;
+        }
+      } else if (curInn.legalBalls >= 6 || curInn.wickets >= maxWickets) {
+        db.prepare(
+          `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = ?`
+        ).run(matchId, match.current_innings);
         full = getFullMatchState(matchId)!;
       }
-    } else if (match.current_innings === 1) {
-      if (curInn.legalBalls >= maxBalls || curInn.wickets >= 10) {
-        db.prepare(
-          `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = 1`
-        ).run(matchId);
+    } else if (match.match_type === 'test') {
+      // Test Format: unlimited overs per innings; only ends at all-out, innings victory, or 4th-innings target chase
+      if (match.current_innings === 4 && full.target !== null && curInn.totalRuns >= full.target) {
+        finalizeMatchResult(matchId);
         full = getFullMatchState(matchId)!;
+      } else if (curInn.wickets >= maxWickets) {
+        db.prepare(
+          `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = ?`
+        ).run(matchId, match.current_innings);
+        if (match.current_innings === 3 || match.current_innings === 4) {
+          finalizeMatchResult(matchId);
+        }
+        full = getFullMatchState(matchId)!;
+      }
+    } else {
+      // Limited-Overs Format
+      const maxBalls = match.overs_per_innings * 6;
+      if (match.current_innings === 2 && full.innings[0]) {
+        if (curInn.totalRuns > full.innings[0].totalRuns) {
+          finalizeMatchResult(matchId);
+          full = getFullMatchState(matchId)!;
+        } else if (curInn.legalBalls >= maxBalls || curInn.wickets >= maxWickets) {
+          finalizeMatchResult(matchId);
+          full = getFullMatchState(matchId)!;
+        }
+      } else if (match.current_innings === 1) {
+        if (curInn.legalBalls >= maxBalls || curInn.wickets >= maxWickets) {
+          db.prepare(
+            `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = 1`
+          ).run(matchId);
+          full = getFullMatchState(matchId)!;
+        }
       }
     }
   }
@@ -822,21 +1110,34 @@ matchesRouter.delete('/:id/balls/last', requireAuth, (req: AuthenticatedRequest,
   }
 
   db.prepare(`DELETE FROM balls WHERE id = ?`).run(last.id);
+  const remainingBalls = db
+    .prepare(
+      `SELECT * FROM balls WHERE match_id = ? AND innings_number = ? ORDER BY seq ASC`
+    )
+    .all(matchId, match.current_innings) as unknown as BallRow[];
+  const remLegalCount = remainingBalls.filter((b) => b.is_legal === 1).length;
+  const currentOverNum = Math.floor(remLegalCount / 6);
+  const prevOverBall = remainingBalls
+    .filter((b) => b.over_number === currentOverNum - 1)
+    .slice(-1)[0];
+  const prevBowlerKey = prevOverBall ? prevOverBall.bowler_key : '';
+
   db.prepare(
-    `UPDATE match_innings_state SET striker_key = ?, non_striker_key = ?, bowler_key = ?, awaiting_next_batter = 0, is_completed = 0
+    `UPDATE match_innings_state SET striker_key = ?, non_striker_key = ?, bowler_key = ?, last_bowler_key = ?, awaiting_next_batter = 0, is_completed = 0
      WHERE match_id = ? AND innings_number = ?`
   ).run(
     last.striker_key,
     last.non_striker_key,
     last.bowler_key,
+    prevBowlerKey,
     matchId,
     match.current_innings
   );
 
-  // If match had been completed on that ball, revert to live
-  if (match.status === 'completed') {
+  // If match had been completed or waiting on tie decision, revert to live
+  if (match.status === 'completed' || match.tie_decision_pending) {
     db.prepare(
-      `UPDATE matches SET status = 'live', winner_team_id = '', result_text = '', mom_player_key = '' WHERE id = ?`
+      `UPDATE matches SET status = 'live', tie_decision_pending = 0, winner_team_id = '', result_text = '', mom_player_key = '' WHERE id = ?`
     ).run(matchId);
   }
 
@@ -948,22 +1249,220 @@ matchesRouter.post('/:id/end-innings', requireAuth, (req: AuthenticatedRequest, 
     return;
   }
 
-  if (match.current_innings === 1) {
-    const st1 = db
-      .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = 1`)
-      .get(matchId) as any;
+  const curInnNum = Number(match.current_innings || 1);
+  const curState = db
+    .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = ?`)
+    .get(matchId, curInnNum) as any;
+
+  if (curState) {
     db.prepare(
-      `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = 1`
-    ).run(matchId);
-    db.prepare(`UPDATE matches SET current_innings = 2 WHERE id = ?`).run(matchId);
-    db.prepare(
-      `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
-       VALUES (?, 2, ?, ?)`
-    ).run(matchId, st1.bowling_team_id, st1.batting_team_id);
-  } else {
-    finalizeMatchResult(matchId);
+      `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = ?`
+    ).run(matchId, curInnNum);
   }
 
+  if (curInnNum >= 101) {
+    // Super Over progression
+    if (curInnNum % 2 === 1 && curState) {
+      const nextSO = curInnNum + 1;
+      db.prepare(`UPDATE matches SET current_innings = ?, tie_decision_pending = 0 WHERE id = ?`).run(
+        nextSO,
+        matchId
+      );
+      db.prepare(
+        `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id, is_super_over)
+         VALUES (?, ?, ?, ?, 1)`
+      ).run(matchId, nextSO, curState.bowling_team_id, curState.batting_team_id);
+    } else {
+      const fullNow = getFullMatchState(matchId)!;
+      const so2 = fullNow.superOvers.find((i) => i.inningsNumber === curInnNum);
+      const so1 = fullNow.superOvers.find((i) => i.inningsNumber === curInnNum - 1);
+      if (so1 && so2) {
+        if (so2.totalRuns > so1.totalRuns) {
+          finalizeMatchResult(matchId, {
+            winnerId: so2.battingTeamId,
+            resultText: `${so2.battingTeamName} won the Super Over`,
+          });
+        } else if (so1.totalRuns > so2.totalRuns) {
+          finalizeMatchResult(matchId, {
+            winnerId: so1.battingTeamId,
+            resultText: `${so1.battingTeamName} won the Super Over`,
+          });
+        } else {
+          db.prepare(
+            `UPDATE matches SET tie_decision_pending = 1, result_text = 'Super Over Tied — Play Next Super Over or Declare Tie' WHERE id = ?`
+          ).run(matchId);
+        }
+      }
+    }
+  } else if (match.match_type === 'test') {
+    if (curInnNum === 1 && curState) {
+      db.prepare(`UPDATE matches SET current_innings = 2 WHERE id = ?`).run(matchId);
+      db.prepare(
+        `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+         VALUES (?, 2, ?, ?)`
+      ).run(matchId, curState.bowling_team_id, curState.batting_team_id);
+    } else if (curInnNum === 2) {
+      // Wait for Follow-On vs Normal Innings 3 decision if Team 1 leads, else user clicks Start 3rd Innings
+      const fullNow = getFullMatchState(matchId)!;
+      if (fullNow.innings.length >= 2 && fullNow.innings[0].totalRuns <= fullNow.innings[1].totalRuns && curState) {
+        db.prepare(`UPDATE matches SET current_innings = 3 WHERE id = ?`).run(matchId);
+        db.prepare(
+          `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+           VALUES (?, 3, ?, ?)`
+        ).run(matchId, curState.bowling_team_id, curState.batting_team_id);
+      }
+      // If Team 1 leads after Innings 2, testSummary.awaitingInnings3Decision stays true for Follow-On prompt
+    } else if (curInnNum === 3 && curState) {
+      finalizeMatchResult(matchId);
+      const after = db.prepare(`SELECT status FROM matches WHERE id = ?`).get(matchId) as any;
+      if (after?.status !== 'completed') {
+        db.prepare(`UPDATE matches SET current_innings = 4 WHERE id = ?`).run(matchId);
+        db.prepare(
+          `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+           VALUES (?, 4, ?, ?)`
+        ).run(matchId, curState.bowling_team_id, curState.batting_team_id);
+      }
+    } else {
+      finalizeMatchResult(matchId);
+    }
+  } else {
+    if (curInnNum === 1 && curState) {
+      db.prepare(`UPDATE matches SET current_innings = 2 WHERE id = ?`).run(matchId);
+      db.prepare(
+        `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+         VALUES (?, 2, ?, ?)`
+      ).run(matchId, curState.bowling_team_id, curState.batting_team_id);
+    } else {
+      finalizeMatchResult(matchId);
+    }
+  }
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+// Test Match: Start 3rd innings normally OR enforce Follow-On
+matchesRouter.post('/:id/follow-on', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can start the 3rd innings' });
+    return;
+  }
+  if (match.match_type !== 'test') {
+    res.status(400).json({ error: 'Follow-on is only available in Test matches' });
+    return;
+  }
+  const st2 = db
+    .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = 2`)
+    .get(matchId) as any;
+  if (!st2) {
+    res.status(400).json({ error: '2nd innings has not been played yet' });
+    return;
+  }
+  const enforce = Boolean(req.body?.enforce);
+  const fullNow = getFullMatchState(matchId)!;
+  const threshold = Number(match.follow_on_threshold ?? 200);
+  const lead = (fullNow.innings[0]?.totalRuns || 0) - (fullNow.innings[1]?.totalRuns || 0);
+  if (enforce && lead < threshold) {
+    res.status(400).json({
+      error: `Follow-on requires a lead of at least ${threshold} runs (current lead: ${lead})`,
+    });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE match_innings_state SET is_completed = 1 WHERE match_id = ? AND innings_number = 2`
+  ).run(matchId);
+
+  // Normal: Team that bowled in 2nd innings (Team A) bats in 3rd.
+  // Follow-On: Team that batted in 2nd innings (Team B) bats again in 3rd!
+  const batTeam3 = enforce ? st2.batting_team_id : st2.bowling_team_id;
+  const bowlTeam3 = enforce ? st2.bowling_team_id : st2.batting_team_id;
+
+  db.prepare(`UPDATE matches SET current_innings = 3, follow_on_enforced = ? WHERE id = ?`).run(
+    enforce ? 1 : 0,
+    matchId
+  );
+  db.prepare(
+    `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id)
+     VALUES (?, 3, ?, ?)`
+  ).run(matchId, batTeam3, bowlTeam3);
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+// Tied Match Decision: Scorer/Host chooses Super Over OR Declares Tie
+matchesRouter.post('/:id/resolve-tie', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can resolve a tied match' });
+    return;
+  }
+  const decision = req.body?.decision === 'super_over' ? 'super_over' : 'declare_tie';
+
+  if (decision === 'declare_tie') {
+    finalizeMatchResult(matchId, { forceDeclareTie: true, winnerId: '', resultText: 'Match Tied' });
+    const full = getFullMatchState(matchId);
+    broadcastMatchUpdate(matchId, full);
+    res.json(full);
+    return;
+  }
+
+  // Start next Super Over (101/102 for 1st SO, 103/104 for 2nd SO, etc.)
+  const existingSO = db
+    .prepare(
+      `SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number >= 101 ORDER BY innings_number DESC LIMIT 1`
+    )
+    .get(matchId) as any;
+
+  let nextSOInn = 101;
+  let batFirstSO = '';
+  let bowlFirstSO = '';
+
+  if (!existingSO) {
+    const st2 = db
+      .prepare(`SELECT * FROM match_innings_state WHERE match_id = ? AND innings_number = 2`)
+      .get(matchId) as any;
+    // ICC rule: Team batting second in main match bats first in Super Over
+    batFirstSO = st2 ? st2.batting_team_id : match.team_b_id;
+    bowlFirstSO = st2 ? st2.bowling_team_id : match.team_a_id;
+  } else {
+    nextSOInn = Number(existingSO.innings_number) + 1;
+    if (nextSOInn % 2 === 0) nextSOInn += 1; // Ensure odd start innings (103, 105...)
+    // Team that batted second in previous Super Over bats first in subsequent Super Over
+    batFirstSO = existingSO.batting_team_id;
+    bowlFirstSO = existingSO.bowling_team_id;
+  }
+
+  db.prepare(
+    `UPDATE matches SET status = 'live', current_innings = ?, tie_decision_pending = 0, result_text = '' WHERE id = ?`
+  ).run(nextSOInn, matchId);
+  db.prepare(
+    `INSERT OR IGNORE INTO match_innings_state (match_id, innings_number, batting_team_id, bowling_team_id, is_super_over)
+     VALUES (?, ?, ?, ?, 1)`
+  ).run(matchId, nextSOInn, batFirstSO, bowlFirstSO);
+
+  const full = getFullMatchState(matchId);
+  broadcastMatchUpdate(matchId, full);
+  res.json(full);
+});
+
+// Test Match Draw / Abandon Result
+matchesRouter.post('/:id/finish-result', requireAuth, (req: AuthenticatedRequest, res) => {
+  const matchId = String(req.params.id);
+  const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
+  if (!match || !isScorerOrHost(match, req.user!.userId)) {
+    res.status(403).json({ error: 'Only host or assigned scorer can finish match' });
+    return;
+  }
+  const outcome = req.body?.outcome === 'nr' ? 'nr' : 'draw';
+  const resultText = outcome === 'nr' ? 'No Result (Abandoned)' : 'Match Drawn';
+  finalizeMatchResult(matchId, { winnerId: '', resultText });
   const full = getFullMatchState(matchId);
   broadcastMatchUpdate(matchId, full);
   res.json(full);

@@ -12,12 +12,16 @@ export default function CreateTournamentScreen() {
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
   const [name, setName] = useState('');
   const [format, setFormat] = useState<'pro' | 'gully'>('pro');
+  const [matchType, setMatchType] = useState<'limited' | 'test'>('limited');
   const [overs, setOvers] = useState('10');
   const [matchesCount, setMatchesCount] = useState('3');
   const [venue, setVenue] = useState('');
   const [pointsWin, setPointsWin] = useState('2');
+  const [pointsLoss, setPointsLoss] = useState('0');
   const [pointsTie, setPointsTie] = useState('1');
+  const [pointsDraw, setPointsDraw] = useState('1');
   const [pointsNr, setPointsNr] = useState('1');
+  const [compulsoryChase, setCompulsoryChase] = useState(false);
   const [autoSchedule, setAutoSchedule] = useState(true);
 
   const isSeries = selectedTeamIds.length === 2;
@@ -38,13 +42,16 @@ export default function CreateTournamentScreen() {
           name: name.trim(),
           type: isSeries ? 'series' : 'tournament',
           format,
-          oversPerInnings: Number(overs) || 10,
+          matchType: format === 'pro' ? matchType : 'limited',
+          oversPerInnings: matchType === 'test' ? 90 : Number(overs) || 10,
           matchesCount: isSeries ? Number(matchesCount) || 3 : undefined,
           venue: venue.trim() || 'City Cricket Ground',
-          pointsWin: Number(pointsWin) || 2,
-          pointsLoss: 0,
-          pointsTie: Number(pointsTie) || 1,
-          pointsNr: Number(pointsNr) || 1,
+          pointsWin: Number(pointsWin) || 0,
+          pointsLoss: Number(pointsLoss) || 0,
+          pointsTie: Number(pointsTie) || 0,
+          pointsDraw: Number(pointsDraw) || 0,
+          pointsNr: Number(pointsNr) || 0,
+          compulsoryChase: matchType === 'limited' ? compulsoryChase : false,
           teamIds: selectedTeamIds,
           autoSchedule,
         },
@@ -77,7 +84,10 @@ export default function CreateTournamentScreen() {
               <TouchableOpacity
                 key={f}
                 style={[styles.modeBtn, format === f && styles.modeBtnActive]}
-                onPress={() => setFormat(f)}
+                onPress={() => {
+                  setFormat(f);
+                  if (f === 'gully') setMatchType('limited');
+                }}
               >
                 <Text style={[styles.modeText, format === f && styles.modeTextActive]}>
                   {f === 'pro' ? 'Professional' : 'Gully / Turf'}
@@ -86,24 +96,52 @@ export default function CreateTournamentScreen() {
             ))}
           </View>
 
-          <Text style={styles.label}>Overs per Innings</Text>
-          <View style={styles.presetRow}>
-            {OVERS_PRESETS.map((ov) => (
-              <TouchableOpacity
-                key={ov}
-                style={[styles.presetChip, overs === ov && styles.presetChipActive]}
-                onPress={() => setOvers(ov)}
-              >
-                <Text style={[styles.presetText, overs === ov && styles.presetTextActive]}>{ov} Ov</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-          <TextInput
-            style={[styles.input, cleanInputStyle]}
-            keyboardType="numeric"
-            value={overs}
-            onChangeText={setOvers}
-          />
+          {format === 'pro' && (
+            <>
+              <Text style={styles.label}>Match Structure</Text>
+              <View style={styles.row}>
+                <TouchableOpacity
+                  style={[styles.modeBtn, matchType === 'limited' && styles.modeBtnActive]}
+                  onPress={() => setMatchType('limited')}
+                >
+                  <Text style={[styles.modeText, matchType === 'limited' && styles.modeTextActive]}>
+                    Limited Overs
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.modeBtn, matchType === 'test' && styles.modeBtnActive]}
+                  onPress={() => setMatchType('test')}
+                >
+                  <Text style={[styles.modeText, matchType === 'test' && styles.modeTextActive]}>
+                    Test (2 Inn/Side)
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </>
+          )}
+
+          {matchType !== 'test' && (
+            <>
+              <Text style={styles.label}>Overs per Innings</Text>
+              <View style={styles.presetRow}>
+                {OVERS_PRESETS.map((ov) => (
+                  <TouchableOpacity
+                    key={ov}
+                    style={[styles.presetChip, overs === ov && styles.presetChipActive]}
+                    onPress={() => setOvers(ov)}
+                  >
+                    <Text style={[styles.presetText, overs === ov && styles.presetTextActive]}>{ov} Ov</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              <TextInput
+                style={[styles.input, cleanInputStyle]}
+                keyboardType="numeric"
+                value={overs}
+                onChangeText={setOvers}
+              />
+            </>
+          )}
 
           <Text style={styles.label}>Primary Venue</Text>
           <TextInput
@@ -114,21 +152,47 @@ export default function CreateTournamentScreen() {
             onChangeText={setVenue}
           />
 
-          <Text style={styles.label}>Points System</Text>
+          <Text style={styles.label}>Points System (Win, Loss, Tie, Draw, NR)</Text>
           <View style={styles.row}>
             <View style={{ flex: 1 }}>
               <Text style={styles.miniLbl}>Win</Text>
               <TextInput style={[styles.input, cleanInputStyle]} keyboardType="numeric" value={pointsWin} onChangeText={setPointsWin} />
             </View>
             <View style={{ flex: 1 }}>
+              <Text style={styles.miniLbl}>Loss</Text>
+              <TextInput style={[styles.input, cleanInputStyle]} keyboardType="numeric" value={pointsLoss} onChangeText={setPointsLoss} />
+            </View>
+            <View style={{ flex: 1 }}>
               <Text style={styles.miniLbl}>Tie</Text>
               <TextInput style={[styles.input, cleanInputStyle]} keyboardType="numeric" value={pointsTie} onChangeText={setPointsTie} />
+            </View>
+          </View>
+          <View style={[styles.row, { marginTop: 8 }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.miniLbl}>Draw</Text>
+              <TextInput style={[styles.input, cleanInputStyle]} keyboardType="numeric" value={pointsDraw} onChangeText={setPointsDraw} />
             </View>
             <View style={{ flex: 1 }}>
               <Text style={styles.miniLbl}>No Result</Text>
               <TextInput style={[styles.input, cleanInputStyle]} keyboardType="numeric" value={pointsNr} onChangeText={setPointsNr} />
             </View>
           </View>
+
+          {matchType === 'limited' && (
+            <View style={styles.switchRow}>
+              <View style={{ flex: 1, marginRight: 10 }}>
+                <Text style={styles.switchLabel}>Compulsory Chase Rule</Text>
+                <Text style={{ fontSize: 11.5, color: Colors.cbTextMuted }}>
+                  If scores tie in 2nd innings, team batting first wins automatically
+                </Text>
+              </View>
+              <Switch
+                value={compulsoryChase}
+                onValueChange={setCompulsoryChase}
+                trackColor={{ true: Colors.cbGreen }}
+              />
+            </View>
+          )}
 
           <TeamSearchAndCreate
             label={`Participating Teams (${selectedTeamIds.length} selected)`}

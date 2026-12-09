@@ -11,6 +11,8 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@expo/vector-icons';
+import { apiRequest } from '../services/api';
 import { Colors } from '../theme/colors';
 import { OutfieldMapModal } from './OutfieldMap';
 
@@ -24,6 +26,12 @@ interface ScorerConsoleProps {
   onSwapBatter: (oldKey: string, newKey: string) => Promise<void>;
   onEndInnings: () => Promise<void>;
   onActivateImpact: (teamId: string, playerKey: string) => Promise<void>;
+  onSaveSquadMember?: (payload: any) => Promise<void>;
+  onRemoveSquadMember?: (teamId: string, playerKey: string) => Promise<void>;
+  onFollowOnDecision?: (enforce: boolean) => Promise<void>;
+  onResolveTie?: (decision: 'super_over' | 'declare_tie') => Promise<void>;
+  onFinishResult?: (outcome: 'draw' | 'nr') => Promise<void>;
+  onOpenMatchCenter?: () => void;
   onTransferScorer: (email: string) => Promise<void>;
   onStartToss: (winnerId: string, decision: 'bat' | 'bowl') => Promise<void>;
 }
@@ -40,16 +48,27 @@ export function ScorerConsole({
   onSwapBatter,
   onEndInnings,
   onActivateImpact,
+  onSaveSquadMember,
+  onRemoveSquadMember,
+  onFollowOnDecision,
+  onResolveTie,
+  onFinishResult,
+  onOpenMatchCenter,
   onTransferScorer,
   onStartToss,
 }: ScorerConsoleProps) {
   const match = matchData.match;
   const insets = useSafeAreaInsets();
   const isPro = match.format === 'pro';
+  const isTest = match.match_type === 'test';
+  const isSuperOver = Number(match.current_innings) >= 101;
   const innings = matchData.innings || [];
+  const superOvers = matchData.superOvers || [];
+  const allInnings = [...innings, ...superOvers];
   const inn1 = innings[0];
   const inn2 = innings[1];
-  const currentInn = innings.find((i: any) => i.inningsNumber === match.current_innings) || inn1;
+  const currentInn =
+    allInnings.find((i: any) => i.inningsNumber === match.current_innings) || inn1;
   const crease = matchData.liveCrease;
 
   const [extraMode, setExtraMode] = useState<ExtraMode>('none');
@@ -97,6 +116,51 @@ export function ScorerConsole({
   const [tossWinner, setTossWinner] = useState(match.team_a_id);
   const [tossDecision, setTossDecision] = useState<'bat' | 'bowl'>('bat');
 
+  // Pre-Toss Squads & Lineup Builder State
+  const [preStep, setPreStep] = useState<'lineups' | 'toss'>('lineups');
+  const [lineupTeamId, setLineupTeamId] = useState(match.team_a_id);
+  const [addSquadOpen, setAddSquadOpen] = useState(false);
+  const [sqEmail, setSqEmail] = useState('');
+  const [sqName, setSqName] = useState('');
+  const [sqRole, setSqRole] = useState('Batter');
+  const [sqBatHand, setSqBatHand] = useState<'right' | 'left'>('right');
+  const [sqBowlArm, setSqBowlArm] = useState<'right' | 'left'>('right');
+  const [sqSquadRole, setSqSquadRole] = useState<'playing_xi' | 'sub'>('playing_xi');
+  const [sqMatchedUser, setSqMatchedUser] = useState<any | null>(null);
+
+  useEffect(() => {
+    if (!addSquadOpen) return;
+    const trimmed = sqEmail.trim();
+    if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setSqMatchedUser(null);
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      try {
+        const res = await apiRequest<{ found: boolean; user: any | null }>(
+          `/api/users/lookup?email=${encodeURIComponent(trimmed)}`
+        );
+        if (cancelled) return;
+        if (res.found && res.user) {
+          setSqMatchedUser(res.user);
+          setSqName(res.user.name || '');
+          setSqRole(res.user.playing_role || 'Batter');
+          setSqBatHand(res.user.batting_hand === 'left' ? 'left' : 'right');
+          setSqBowlArm(res.user.bowling_arm === 'left' ? 'left' : 'right');
+        } else {
+          setSqMatchedUser(null);
+        }
+      } catch {
+        if (!cancelled) setSqMatchedUser(null);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [sqEmail, addSquadOpen]);
+
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [transferEmail, setTransferEmail] = useState('');
 
@@ -107,15 +171,25 @@ export function ScorerConsole({
   const battingSquad = (matchData.squads || []).filter(
     (s: any) =>
       s.team_id === activeState?.batting_team_id &&
-      (s.squad_role === 'playing_xi' || (s.squad_role === 'impact' && s.entered_as_impact === 1))
+      (s.squad_role === 'playing_xi' || s.entered_as_impact === 1)
   );
   const bowlingSquad = (matchData.squads || []).filter(
     (s: any) =>
       s.team_id === activeState?.bowling_team_id &&
-      (s.squad_role === 'playing_xi' || (s.squad_role === 'impact' && s.entered_as_impact === 1))
+      (s.squad_role === 'playing_xi' || s.entered_as_impact === 1)
+  );
+  // Subs can act as both Impact Player AND Substitute Fielder
+  const bowlingFielders = (matchData.squads || []).filter(
+    (s: any) =>
+      s.team_id === activeState?.bowling_team_id &&
+      (s.squad_role === 'playing_xi' || s.squad_role === 'sub' || s.entered_as_impact === 1)
   );
   const impactCandidates = (matchData.squads || []).filter(
-    (s: any) => (s.squad_role === 'impact' || s.squad_role === 'sub') && s.entered_as_impact === 0
+    (s: any) =>
+      (s.squad_role === 'impact' || s.squad_role === 'sub') && s.entered_as_impact === 0
+  );
+  const dismissedKeys = new Set(
+    (currentInn?.batters || []).filter((b: any) => b.isOut).map((b: any) => b.playerKey)
   );
 
   const strikerSquadObj = battingSquad.find((s: any) => s.player_key === crease?.striker?.playerKey);
@@ -214,45 +288,381 @@ export function ScorerConsole({
   };
 
   if (match.status === 'upcoming') {
+    const teamAPlaying = (matchData.squads || []).filter(
+      (s: any) => s.team_id === match.team_a_id && s.squad_role === 'playing_xi'
+    ).length;
+    const teamBPlaying = (matchData.squads || []).filter(
+      (s: any) => s.team_id === match.team_b_id && s.squad_role === 'playing_xi'
+    ).length;
+    const teamASubs = (matchData.squads || []).filter(
+      (s: any) => s.team_id === match.team_a_id && (s.squad_role === 'sub' || s.squad_role === 'impact')
+    ).length;
+    const teamBSubs = (matchData.squads || []).filter(
+      (s: any) => s.team_id === match.team_b_id && (s.squad_role === 'sub' || s.squad_role === 'impact')
+    ).length;
+    const activeLineupPlayers = (matchData.squads || []).filter(
+      (s: any) => s.team_id === lineupTeamId
+    );
+    const activeTeamObj = lineupTeamId === match.team_a_id ? matchData.teamA : matchData.teamB;
+
     return (
-      <View style={styles.tossContainer}>
-        <Text style={styles.tossTitle}>Match Toss</Text>
-        <Text style={styles.tossSub}>{match.title}</Text>
-        <Text style={styles.tossLabel}>Toss Won By</Text>
-        <View style={styles.tossRow}>
-          {[matchData.teamA, matchData.teamB].map((t: any) => (
-            <TouchableOpacity
-              key={t.id}
-              style={[styles.tossBtn, tossWinner === t.id && styles.tossBtnActive]}
-              onPress={() => setTossWinner(t.id)}
-            >
-              <Text style={styles.tossBtnText}>{t.name}</Text>
-            </TouchableOpacity>
-          ))}
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={{ padding: 14, paddingBottom: Math.max(insets.bottom + 24, 36) }}
+      >
+        <Text style={styles.tossTitle}>Pre-Match Setup</Text>
+        <Text style={styles.tossSub}>
+          {match.title} • {isTest ? 'Test Match (2 Inn/Side)' : `${match.overs_per_innings} Ov`}
+        </Text>
+
+        {/* Step Toggle: 1. Playing Squads & Subs  |  2. Toss */}
+        <View style={styles.preStepRow}>
+          <TouchableOpacity
+            style={[styles.preStepBtn, preStep === 'lineups' && styles.preStepBtnActive]}
+            onPress={() => setPreStep('lineups')}
+          >
+            <Text style={[styles.preStepText, preStep === 'lineups' && styles.preStepTextActive]}>
+              1. Squads & Lineups
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.preStepBtn, preStep === 'toss' && styles.preStepBtnActive]}
+            onPress={() => setPreStep('toss')}
+          >
+            <Text style={[styles.preStepText, preStep === 'toss' && styles.preStepTextActive]}>
+              2. Toss & Start
+            </Text>
+          </TouchableOpacity>
         </View>
-        <Text style={styles.tossLabel}>Elected To</Text>
-        <View style={styles.tossRow}>
-          {(['bat', 'bowl'] as const).map((dec) => (
-            <TouchableOpacity
-              key={dec}
-              style={[styles.tossBtn, tossDecision === dec && styles.tossBtnActive]}
-              onPress={() => setTossDecision(dec)}
-            >
-              <Text style={styles.tossBtnText}>{dec.toUpperCase()}</Text>
+
+        {preStep === 'lineups' ? (
+          <View>
+            {/* Team A / Team B Switch */}
+            <View style={styles.tossRow}>
+              {[
+                { tm: matchData.teamA, playing: teamAPlaying, subs: teamASubs },
+                { tm: matchData.teamB, playing: teamBPlaying, subs: teamBSubs },
+              ].map(({ tm, playing, subs }) => (
+                <TouchableOpacity
+                  key={tm.id}
+                  style={[styles.tossBtn, lineupTeamId === tm.id && styles.tossBtnActive]}
+                  onPress={() => setLineupTeamId(tm.id)}
+                >
+                  <Text style={styles.tossBtnText} numberOfLines={1}>
+                    {tm.short_name}: {playing} Playing • {subs} Sub
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <View style={styles.lineupBanner}>
+              <Text style={styles.lineupHint}>
+                Set any number of Playing members (11 or custom) & Subs (Subs act as both Impact Player & Substitute Fielder).
+              </Text>
+            </View>
+
+            {onSaveSquadMember && (
+              <TouchableOpacity
+                style={styles.addSquadBtn}
+                onPress={() => {
+                  setSqEmail('');
+                  setSqName('');
+                  setSqMatchedUser(null);
+                  setSqSquadRole('playing_xi');
+                  setAddSquadOpen(true);
+                }}
+              >
+                <Ionicons name="person-add-outline" size={16} color="#FFFFFF" />
+                <Text style={styles.addSquadBtnText}>+ Add Player to {activeTeamObj.short_name}</Text>
+              </TouchableOpacity>
+            )}
+
+            {activeLineupPlayers.length === 0 ? (
+              <View style={styles.hudCard}>
+                <Text style={{ color: Colors.scorerMuted, textAlign: 'center', fontSize: 13 }}>
+                  No players in {activeTeamObj.name} yet. Tap "+ Add Player" above to add squad members before the toss.
+                </Text>
+              </View>
+            ) : (
+              activeLineupPlayers.map((p: any) => (
+                <View key={p.player_key} style={styles.lineupCard}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <View style={{ flex: 1, marginRight: 8 }}>
+                      <Text style={styles.playerPickName}>
+                        {p.formattedName}
+                        {p.is_captain ? ' (c)' : ''}
+                        {p.is_wk ? ' (wk)' : ''}
+                      </Text>
+                      <Text style={styles.playerPickMeta}>
+                        {p.playing_role} • {p.batting_hand === 'left' ? 'LHB' : 'RHB'}
+                      </Text>
+                    </View>
+                    {onRemoveSquadMember && (
+                      <TouchableOpacity
+                        style={{ padding: 6 }}
+                        onPress={() => onRemoveSquadMember(lineupTeamId, p.player_key)}
+                      >
+                        <Ionicons name="trash-outline" size={17} color="#FCA5A5" />
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  <View style={styles.lineupRolesRow}>
+                    {(
+                      [
+                        ['playing_xi', 'Playing'],
+                        ['sub', 'Sub (Imp/Fld)'],
+                        ['bench', 'Bench'],
+                      ] as const
+                    ).map(([roleKey, lbl]) => (
+                      <TouchableOpacity
+                        key={roleKey}
+                        style={[
+                          styles.roleToggleBtn,
+                          p.squad_role === roleKey && styles.roleToggleBtnActive,
+                        ]}
+                        onPress={() =>
+                          onSaveSquadMember?.({
+                            teamId: lineupTeamId,
+                            playerKey: p.player_key,
+                            squadRole: roleKey,
+                          })
+                        }
+                      >
+                        <Text
+                          style={[
+                            styles.roleToggleText,
+                            p.squad_role === roleKey && { color: '#FFFFFF', fontWeight: '800' },
+                          ]}
+                        >
+                          {lbl}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                    <TouchableOpacity
+                      style={[styles.roleToggleBtn, Boolean(p.is_captain) && styles.roleBadgeActive]}
+                      onPress={() =>
+                        onSaveSquadMember?.({
+                          teamId: lineupTeamId,
+                          playerKey: p.player_key,
+                          isCaptain: !p.is_captain,
+                        })
+                      }
+                    >
+                      <Text style={styles.roleToggleText}>(c)</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.roleToggleBtn, Boolean(p.is_wk) && styles.roleBadgeActive]}
+                      onPress={() =>
+                        onSaveSquadMember?.({
+                          teamId: lineupTeamId,
+                          playerKey: p.player_key,
+                          isWk: !p.is_wk,
+                        })
+                      }
+                    >
+                      <Text style={styles.roleToggleText}>(wk)</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))
+            )}
+
+            <TouchableOpacity style={styles.startMatchBtn} onPress={() => setPreStep('toss')}>
+              <Text style={styles.startMatchBtnText}>Proceed to Toss →</Text>
             </TouchableOpacity>
-          ))}
-        </View>
-        <TouchableOpacity
-          style={styles.startMatchBtn}
-          onPress={() => onStartToss(tossWinner, tossDecision)}
-        >
-          <Text style={styles.startMatchBtnText}>Start Match</Text>
-        </TouchableOpacity>
-      </View>
+          </View>
+        ) : (
+          <View>
+            <View style={styles.hudCard}>
+              <Text style={styles.hudMutedText}>
+                {matchData.teamA.short_name}: {teamAPlaying} Playing, {teamASubs} Sub/Impact  •{' '}
+                {matchData.teamB.short_name}: {teamBPlaying} Playing, {teamBSubs} Sub/Impact
+              </Text>
+            </View>
+            <Text style={styles.tossLabel}>Toss Won By</Text>
+            <View style={styles.tossRow}>
+              {[matchData.teamA, matchData.teamB].map((t: any) => (
+                <TouchableOpacity
+                  key={t.id}
+                  style={[styles.tossBtn, tossWinner === t.id && styles.tossBtnActive]}
+                  onPress={() => setTossWinner(t.id)}
+                >
+                  <Text style={styles.tossBtnText}>{t.name}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={styles.tossLabel}>Elected To</Text>
+            <View style={styles.tossRow}>
+              {(['bat', 'bowl'] as const).map((dec) => (
+                <TouchableOpacity
+                  key={dec}
+                  style={[styles.tossBtn, tossDecision === dec && styles.tossBtnActive]}
+                  onPress={() => setTossDecision(dec)}
+                >
+                  <Text style={styles.tossBtnText}>{dec.toUpperCase()}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <TouchableOpacity
+              style={styles.startMatchBtn}
+              onPress={() => {
+                if (teamAPlaying === 0 || teamBPlaying === 0) {
+                  Alert.alert(
+                    'Lineups Incomplete',
+                    'Please add and select at least 1 Playing player for both teams first.'
+                  );
+                  setPreStep('lineups');
+                  return;
+                }
+                onStartToss(tossWinner, tossDecision);
+              }}
+            >
+              <Text style={styles.startMatchBtnText}>Start Match</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* Inline Add Player Modal (Pre-Toss) */}
+        <Modal visible={addSquadOpen} transparent animationType="slide">
+          <View style={styles.modalOverlay}>
+            <View style={styles.modalCard}>
+              <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+                <Text style={styles.modalTitle}>Add Player to {activeTeamObj.name}</Text>
+                <Text style={styles.modalLabel}>Email ID (registered players freeze roles)</Text>
+                <TextInput
+                  style={styles.modalInput}
+                  placeholder="player@example.com (optional for guest)"
+                  placeholderTextColor="#6B7280"
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                  value={sqEmail}
+                  onChangeText={setSqEmail}
+                />
+                {sqMatchedUser && (
+                  <Text style={{ color: '#4ADE80', fontSize: 12, fontWeight: '700', marginTop: 6 }}>
+                    Registered: {sqMatchedUser.name} ({sqMatchedUser.playing_role}) — Roles Locked
+                  </Text>
+                )}
+                <Text style={styles.modalLabel}>
+                  Player Name {sqMatchedUser ? '(auto-filled)' : '(unregistered guest #player)'}
+                </Text>
+                <TextInput
+                  style={[styles.modalInput, sqMatchedUser && { opacity: 0.6 }]}
+                  editable={!sqMatchedUser}
+                  placeholder="Player Name"
+                  placeholderTextColor="#6B7280"
+                  value={sqName}
+                  onChangeText={setSqName}
+                />
+
+                <Text style={styles.modalLabel}>Match Slot</Text>
+                <View style={styles.outTypesWrap}>
+                  <TouchableOpacity
+                    style={[styles.outChip, sqSquadRole === 'playing_xi' && styles.outChipActive]}
+                    onPress={() => setSqSquadRole('playing_xi')}
+                  >
+                    <Text style={styles.outChipText}>Playing</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.outChip, sqSquadRole === 'sub' && styles.outChipActive]}
+                    onPress={() => setSqSquadRole('sub')}
+                  >
+                    <Text style={styles.outChipText}>Sub (Impact & Fielder)</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {!sqMatchedUser && (
+                  <>
+                    <Text style={styles.modalLabel}>Playing Role</Text>
+                    <View style={styles.outTypesWrap}>
+                      {['Batter', 'Bowler', 'Batting Allrounder', 'WK-Batter'].map((r) => (
+                        <TouchableOpacity
+                          key={r}
+                          style={[styles.outChip, sqRole === r && styles.outChipActive]}
+                          onPress={() => setSqRole(r)}
+                        >
+                          <Text style={styles.outChipText}>{r}</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                    <Text style={styles.modalLabel}>Batting Hand / Bowling Arm</Text>
+                    <View style={styles.outTypesWrap}>
+                      {(['right', 'left'] as const).map((h) => (
+                        <TouchableOpacity
+                          key={`bat_${h}`}
+                          style={[styles.outChip, sqBatHand === h && styles.outChipActive]}
+                          onPress={() => setSqBatHand(h)}
+                        >
+                          <Text style={styles.outChipText}>{h === 'right' ? 'RHB' : 'LHB'}</Text>
+                        </TouchableOpacity>
+                      ))}
+                      {(['right', 'left'] as const).map((a) => (
+                        <TouchableOpacity
+                          key={`bowl_${a}`}
+                          style={[styles.outChip, sqBowlArm === a && styles.outChipActive]}
+                          onPress={() => setSqBowlArm(a)}
+                        >
+                          <Text style={styles.outChipText}>{a === 'right' ? 'RA' : 'LA'} Bowl</Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  </>
+                )}
+
+                <View style={styles.modalActions}>
+                  <TouchableOpacity style={styles.modalCancelBtn} onPress={() => setAddSquadOpen(false)}>
+                    <Text style={styles.ctrlBtnText}>Cancel</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.modalConfirmBtn}
+                    onPress={async () => {
+                      if (!sqEmail.trim() && !sqName.trim()) {
+                        Alert.alert('Required', 'Enter Email ID or player name.');
+                        return;
+                      }
+                      try {
+                        await onSaveSquadMember?.({
+                          teamId: lineupTeamId,
+                          email: sqEmail.trim() || undefined,
+                          displayName: sqMatchedUser ? sqMatchedUser.name : sqName.trim(),
+                          battingHand: sqMatchedUser ? sqMatchedUser.batting_hand : sqBatHand,
+                          bowlingArm: sqMatchedUser ? sqMatchedUser.bowling_arm : sqBowlArm,
+                          bowlingStyle: sqMatchedUser ? sqMatchedUser.bowling_style : 'Medium Fast',
+                          playingRole: sqMatchedUser ? sqMatchedUser.playing_role : sqRole,
+                          squadRole: sqSquadRole,
+                          addToTeam: true,
+                        });
+                        setAddSquadOpen(false);
+                      } catch (err: any) {
+                        Alert.alert('Error', err.message || 'Could not add player');
+                      }
+                    }}
+                  >
+                    <Text style={styles.ctrlBtnText}>Add Player</Text>
+                  </TouchableOpacity>
+                </View>
+              </ScrollView>
+            </View>
+          </View>
+        </Modal>
+      </ScrollView>
     );
   }
 
   const latestOverBalls = currentInn?.oversSummary?.[0]?.balls || [];
+
+  const testSum = matchData.testSummary;
+  const tiePending = Boolean(match.tie_decision_pending);
+  const needsStriker = !crease?.striker;
+  const needsNonStriker = isPro && !crease?.nonStriker;
+  const needsBowler = !crease?.bowler;
+
+  const formatHudTeamScore = (teamId: string) => {
+    const teamInns = innings.filter((i: any) => i.battingTeamId === teamId);
+    if (teamInns.length === 0) return 'Yet to bat';
+    return teamInns.map((i: any) => `${i.totalRuns}/${i.wickets}(${i.overs})`).join(' & ');
+  };
 
   return (
     <ScrollView
@@ -262,26 +672,37 @@ export function ScorerConsole({
       {/* TOP LIVE SCORE HUD */}
       <View style={styles.hudCard}>
         <View style={styles.hudRow}>
-          <Text style={styles.hudTeamScore}>
-            {matchData.teamA.short_name}:{' '}
-            {inn1 && inn1.battingTeamId === matchData.teamA.id
-              ? `${inn1.totalRuns}/${inn1.wickets}(${inn1.overs})`
-              : inn2 && inn2.battingTeamId === matchData.teamA.id
-              ? `${inn2.totalRuns}/${inn2.wickets}(${inn2.overs})`
-              : 'Yet to bat'}
+          <Text style={styles.hudTeamScore} numberOfLines={1}>
+            {matchData.teamA.short_name}: {formatHudTeamScore(matchData.teamA.id)}
           </Text>
           <View style={styles.formatBadge}>
-            <Text style={styles.formatBadgeText}>{isPro ? 'PRO' : 'GULLY'}</Text>
+            <Text style={styles.formatBadgeText}>
+              {isSuperOver
+                ? 'SUPER OVER'
+                : isTest
+                ? `TEST • INN ${match.current_innings}`
+                : isPro
+                ? 'PRO'
+                : 'GULLY'}
+            </Text>
           </View>
-          <Text style={styles.hudTeamScore}>
-            {matchData.teamB.short_name}:{' '}
-            {inn1 && inn1.battingTeamId === matchData.teamB.id
-              ? `${inn1.totalRuns}/${inn1.wickets}(${inn1.overs})`
-              : inn2 && inn2.battingTeamId === matchData.teamB.id
-              ? `${inn2.totalRuns}/${inn2.wickets}(${inn2.overs})`
-              : 'Yet to bat'}
+          <Text style={styles.hudTeamScore} numberOfLines={1}>
+            {matchData.teamB.short_name}: {formatHudTeamScore(matchData.teamB.id)}
           </Text>
         </View>
+
+        {isSuperOver && superOvers.length > 0 && (
+          <Text style={{ color: '#FDE68A', fontSize: 12, fontWeight: '700', marginTop: 6, textAlign: 'center' }}>
+            SO: {superOvers.map((s: any) => `${s.battingTeamShort} ${s.totalRuns}/${s.wickets}(${s.overs})`).join(' vs ')}
+            {matchData.target ? ` • Target ${matchData.target}` : ''}
+          </Text>
+        )}
+
+        {!isSuperOver && matchData.target && match.status === 'live' ? (
+          <Text style={{ color: '#4ADE80', fontSize: 12, fontWeight: '700', marginTop: 6, textAlign: 'center' }}>
+            Target: {matchData.target} • Need {Math.max(0, matchData.target - (currentInn?.totalRuns || 0))} runs
+          </Text>
+        ) : null}
 
         <View style={styles.hudDivider} />
 
@@ -350,6 +771,98 @@ export function ScorerConsole({
           </ScrollView>
         </View>
       </View>
+
+      {/* COMPLETED MATCH BANNER */}
+      {match.status === 'completed' && (
+        <View style={styles.decisionCard}>
+          <Text style={styles.decisionTitle}>Match Completed</Text>
+          <Text style={styles.decisionSub}>{match.result_text}</Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+            {onOpenMatchCenter && (
+              <TouchableOpacity style={styles.ctrlBtnGreen} onPress={onOpenMatchCenter}>
+                <Text style={styles.ctrlBtnText}>View Full Scorecard</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity style={styles.ctrlBtnDanger} onPress={onUndoBall}>
+              <Text style={styles.ctrlBtnText}>Undo Last Ball</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* TIED MATCH / SUPER OVER DECISION */}
+      {match.status === 'live' && tiePending && onResolveTie && (
+        <View style={styles.decisionCard}>
+          <Text style={styles.decisionTitle}>Scores Level — Match Tied!</Text>
+          <Text style={styles.decisionSub}>
+            Scorer / Host decision: continue with a Super Over or declare the match tied.
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+            <TouchableOpacity style={[styles.ctrlBtnGreen, { flex: 1, alignItems: 'center' }]} onPress={() => onResolveTie('super_over')}>
+              <Text style={styles.ctrlBtnText}>Play Super Over</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.ctrlBtn, { flex: 1, alignItems: 'center' }]} onPress={() => onResolveTie('declare_tie')}>
+              <Text style={styles.ctrlBtnText}>Declare Match Tied</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* TEST MATCH FOLLOW-ON / INNINGS 3 DECISION */}
+      {match.status === 'live' && testSum?.awaitingInnings3Decision && onFollowOnDecision && (
+        <View style={styles.decisionCard}>
+          <Text style={styles.decisionTitle}>2nd Innings Complete</Text>
+          <Text style={styles.decisionSub}>
+            {matchData.innings?.[0]?.battingTeamName} leads by {testSum.leadAfterInn2} runs
+            {testSum.canEnforceFollowOn
+              ? ` (Follow-On available — threshold ${testSum.followOnThreshold})`
+              : ` (Follow-On requires ${testSum.followOnThreshold}+ run lead)`}
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+            {testSum.canEnforceFollowOn && (
+              <TouchableOpacity style={styles.ctrlBtnGreen} onPress={() => onFollowOnDecision(true)}>
+                <Text style={styles.ctrlBtnText}>Enforce Follow-On</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity style={styles.ctrlBtn} onPress={() => onFollowOnDecision(false)}>
+              <Text style={styles.ctrlBtnText}>Bat Again (3rd Inn)</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* AWAITING BATTER / BOWLER PROMPT */}
+      {match.status === 'live' && !tiePending && !testSum?.awaitingInnings3Decision && (needsStriker || needsNonStriker || needsBowler) && (
+        <View style={styles.awaitBanner}>
+          <Text style={styles.awaitText}>
+            Next up:{' '}
+            {[
+              needsStriker ? 'Select Striker' : '',
+              needsNonStriker ? 'Select Non-Striker' : '',
+              needsBowler ? 'Select Bowler' : '',
+            ]
+              .filter(Boolean)
+              .join(' • ')}
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            {needsStriker && (
+              <TouchableOpacity style={styles.awaitBtn} onPress={() => setCreaseModalMode('striker')}>
+                <Text style={styles.awaitBtnText}>+ Striker</Text>
+              </TouchableOpacity>
+            )}
+            {needsNonStriker && (
+              <TouchableOpacity style={styles.awaitBtn} onPress={() => setCreaseModalMode('nonStriker')}>
+                <Text style={styles.awaitBtnText}>+ Non-Striker</Text>
+              </TouchableOpacity>
+            )}
+            {needsBowler && (
+              <TouchableOpacity style={styles.awaitBtn} onPress={() => setCreaseModalMode('bowler')}>
+                <Text style={styles.awaitBtnText}>+ Bowler</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
 
       {/* ACTIVE EXTRA / HALF-CROSS BANNER */}
       {(extraMode !== 'none' || halfCriss) && (
@@ -484,9 +997,32 @@ export function ScorerConsole({
           </TouchableOpacity>
           <TouchableOpacity style={styles.ctrlBtnGreen} onPress={onEndInnings}>
             <Text style={styles.ctrlBtnText}>
-              {match.current_innings === 1 ? 'End Innings' : 'Finish Match'}
+              {isTest
+                ? match.current_innings < 4
+                  ? 'Declare / End Inn'
+                  : 'Finish Test'
+                : isSuperOver
+                ? match.current_innings % 2 === 1
+                  ? 'End SO Innings'
+                  : 'Finish SO'
+                : match.current_innings === 1
+                ? 'End Innings'
+                : 'Finish Match'}
             </Text>
           </TouchableOpacity>
+          {isTest && match.status === 'live' && onFinishResult && (
+            <TouchableOpacity
+              style={styles.ctrlBtn}
+              onPress={() =>
+                Alert.alert('Declare Draw?', 'End this Test match as a Draw?', [
+                  { text: 'Cancel', style: 'cancel' },
+                  { text: 'Declare Draw', onPress: () => onFinishResult('draw') },
+                ])
+              }
+            >
+              <Text style={styles.ctrlBtnText}>Declare Draw</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
         {impactCandidates.length > 0 && (
@@ -566,7 +1102,7 @@ export function ScorerConsole({
               <>
                 <Text style={styles.modalLabel}>Fielder / WK</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 40, marginBottom: 8 }}>
-                  {bowlingSquad.map((f: any) => (
+                  {bowlingFielders.map((f: any) => (
                     <TouchableOpacity
                       key={f.player_key}
                       style={[styles.outChip, { marginRight: 6 }, outFielderKey === f.player_key && styles.outChipActive]}
@@ -575,7 +1111,10 @@ export function ScorerConsole({
                         setOutFielderName(f.formattedName);
                       }}
                     >
-                      <Text style={styles.outChipText}>{f.formattedName}</Text>
+                      <Text style={styles.outChipText}>
+                        {f.formattedName}
+                        {f.squad_role === 'sub' ? ' (Sub)' : ''}
+                      </Text>
                     </TouchableOpacity>
                   ))}
                 </ScrollView>
@@ -630,13 +1169,16 @@ export function ScorerConsole({
                   <>
                     <Text style={styles.modalLabel}>Assist Fielder</Text>
                     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 40 }}>
-                      {bowlingSquad.map((f: any) => (
+                      {bowlingFielders.map((f: any) => (
                         <TouchableOpacity
                           key={f.player_key}
                           style={[styles.outChip, { marginRight: 6 }, outAssistKey === f.player_key && styles.outChipActive]}
                           onPress={() => setOutAssistKey(outAssistKey === f.player_key ? '' : f.player_key)}
                         >
-                          <Text style={styles.outChipText}>{f.formattedName}</Text>
+                          <Text style={styles.outChipText}>
+                            {f.formattedName}
+                            {f.squad_role === 'sub' ? ' (Sub)' : ''}
+                          </Text>
                         </TouchableOpacity>
                       ))}
                     </ScrollView>
@@ -697,34 +1239,45 @@ export function ScorerConsole({
               {(creaseModalMode === 'bowler' || creaseModalMode === 'retireBowler' ? bowlingSquad : battingSquad)
                 .filter((p: any) => {
                   if (creaseModalMode === 'retireBowler') return p.player_key !== crease?.bowler?.playerKey;
-                  if (creaseModalMode === 'striker') return p.player_key !== crease?.nonStriker?.playerKey;
-                  if (creaseModalMode === 'nonStriker') return p.player_key !== crease?.striker?.playerKey;
+                  if (creaseModalMode === 'striker') {
+                    return p.player_key !== crease?.nonStriker?.playerKey && !dismissedKeys.has(p.player_key);
+                  }
+                  if (creaseModalMode === 'nonStriker') {
+                    return p.player_key !== crease?.striker?.playerKey && !dismissedKeys.has(p.player_key);
+                  }
                   return true;
                 })
-                .map((p: any) => (
-                  <TouchableOpacity
-                    key={p.player_key}
-                    style={styles.playerPickRow}
-                    onPress={async () => {
-                      const mode = creaseModalMode;
-                      setCreaseModalMode(null);
-                      try {
-                        if (mode === 'striker') await onSetCrease({ strikerKey: p.player_key });
-                        else if (mode === 'nonStriker') await onSetCrease({ nonStrikerKey: p.player_key });
-                        else if (mode === 'bowler') await onSetCrease({ bowlerKey: p.player_key });
-                        else if (mode === 'retireBowler') await onBowlerRetiredHurt(p.player_key);
-                        else if (mode === 'swapBatter' && swapOldKey) await onSwapBatter(swapOldKey, p.player_key);
-                      } catch (err: any) {
-                        Alert.alert('Update Failed', err.message || 'Could not update player');
-                      }
-                    }}
-                  >
-                    <Text style={styles.playerPickName}>{p.formattedName}</Text>
-                    <Text style={styles.playerPickMeta}>
-                      {p.playing_role} • {p.batting_hand.toUpperCase()}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
+                .map((p: any) => {
+                  const isPrevBowler =
+                    creaseModalMode === 'bowler' && crease?.lastBowler?.playerKey === p.player_key;
+                  return (
+                    <TouchableOpacity
+                      key={p.player_key}
+                      style={[styles.playerPickRow, isPrevBowler && { opacity: 0.55 }]}
+                      onPress={async () => {
+                        const mode = creaseModalMode;
+                        setCreaseModalMode(null);
+                        try {
+                          if (mode === 'striker') await onSetCrease({ strikerKey: p.player_key });
+                          else if (mode === 'nonStriker') await onSetCrease({ nonStrikerKey: p.player_key });
+                          else if (mode === 'bowler') await onSetCrease({ bowlerKey: p.player_key });
+                          else if (mode === 'retireBowler') await onBowlerRetiredHurt(p.player_key);
+                          else if (mode === 'swapBatter' && swapOldKey) await onSwapBatter(swapOldKey, p.player_key);
+                        } catch (err: any) {
+                          Alert.alert('Update Failed', err.message || 'Could not update player');
+                        }
+                      }}
+                    >
+                      <Text style={styles.playerPickName}>
+                        {p.formattedName}
+                        {isPrevBowler ? ' (Prev Over)' : ''}
+                      </Text>
+                      <Text style={styles.playerPickMeta}>
+                        {p.playing_role} • {p.batting_hand.toUpperCase()}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
             </ScrollView>
             <TouchableOpacity style={[styles.modalCancelBtn, { marginTop: 10 }]} onPress={() => setCreaseModalMode(null)}>
               <Text style={styles.ctrlBtnText}>Close</Text>
@@ -994,4 +1547,87 @@ const styles = StyleSheet.create({
   },
   playerPickName: { color: '#FFFFFF', fontSize: 14, fontWeight: '600' },
   playerPickMeta: { color: Colors.scorerMuted, fontSize: 12 },
+  preStepRow: { flexDirection: 'row', gap: 8, marginBottom: 14 },
+  preStepBtn: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: Colors.scorerCard,
+    borderWidth: 1,
+    borderColor: Colors.scorerBorder,
+    alignItems: 'center',
+  },
+  preStepBtnActive: { backgroundColor: Colors.cbGreen, borderColor: '#34D399' },
+  preStepText: { color: Colors.scorerMuted, fontWeight: '700', fontSize: 12.5 },
+  preStepTextActive: { color: '#FFFFFF', fontWeight: '800' },
+  lineupBanner: {
+    backgroundColor: '#13202E',
+    borderWidth: 1,
+    borderColor: '#1E3A5F',
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 10,
+  },
+  lineupHint: { color: '#BFDBFE', fontSize: 11.5, lineHeight: 16 },
+  addSquadBtn: {
+    flexDirection: 'row',
+    gap: 6,
+    backgroundColor: Colors.cbGreen,
+    borderRadius: 10,
+    paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 10,
+  },
+  addSquadBtnText: { color: '#FFFFFF', fontWeight: '800', fontSize: 13 },
+  lineupCard: {
+    backgroundColor: Colors.scorerCard,
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: Colors.scorerBorder,
+    marginTop: 8,
+    gap: 8,
+  },
+  lineupRolesRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  roleToggleBtn: {
+    backgroundColor: '#252B36',
+    borderWidth: 1,
+    borderColor: '#374151',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 8,
+  },
+  roleToggleBtnActive: { backgroundColor: Colors.cbGreen, borderColor: '#34D399' },
+  roleBadgeActive: { backgroundColor: '#1D4ED8', borderColor: '#60A5FA' },
+  roleToggleText: { color: '#E5E7EB', fontSize: 11, fontWeight: '700' },
+  decisionCard: {
+    marginHorizontal: 12,
+    marginBottom: 10,
+    backgroundColor: '#0F2922',
+    borderWidth: 1,
+    borderColor: '#059669',
+    borderRadius: 12,
+    padding: 14,
+  },
+  decisionTitle: { color: '#6EE7B7', fontSize: 15, fontWeight: '800' },
+  decisionSub: { color: '#D1FAE5', fontSize: 12.5, marginTop: 4 },
+  awaitBanner: {
+    marginHorizontal: 12,
+    marginBottom: 10,
+    backgroundColor: '#2D2006',
+    borderWidth: 1,
+    borderColor: '#D97706',
+    borderRadius: 10,
+    padding: 10,
+    gap: 8,
+  },
+  awaitText: { color: '#FDE68A', fontSize: 12, fontWeight: '700' },
+  awaitBtn: {
+    backgroundColor: '#B45309',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  awaitBtnText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' },
 });

@@ -5,6 +5,7 @@ import {
   Modal,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -53,16 +54,22 @@ export default function TournamentCenterScreen() {
 
   const [editOpen, setEditOpen] = useState(false);
   const [ptsWin, setPtsWin] = useState('2');
+  const [ptsLoss, setPtsLoss] = useState('0');
   const [ptsTie, setPtsTie] = useState('1');
+  const [ptsDraw, setPtsDraw] = useState('1');
   const [ptsNr, setPtsNr] = useState('1');
+  const [compulsoryChase, setCompulsoryChase] = useState(false);
 
   const load = async () => {
     try {
       const res = await apiRequest(`/api/tournaments/${id}`);
       setData(res);
       setPtsWin(String(res.tournament.points_win));
+      setPtsLoss(String(res.tournament.points_loss ?? 0));
       setPtsTie(String(res.tournament.points_tie));
+      setPtsDraw(String(res.tournament.points_draw ?? 1));
       setPtsNr(String(res.tournament.points_nr));
+      setCompulsoryChase(Boolean(res.tournament.compulsory_chase));
     } catch {
       // ignore
     }
@@ -100,9 +107,12 @@ export default function TournamentCenterScreen() {
       const updated = await apiRequest(`/api/tournaments/${id}`, {
         method: 'PATCH',
         body: {
-          pointsWin: Number(ptsWin) || 2,
-          pointsTie: Number(ptsTie) || 1,
-          pointsNr: Number(ptsNr) || 1,
+          pointsWin: Number(ptsWin) || 0,
+          pointsLoss: Number(ptsLoss) || 0,
+          pointsTie: Number(ptsTie) || 0,
+          pointsDraw: Number(ptsDraw) || 0,
+          pointsNr: Number(ptsNr) || 0,
+          compulsoryChase,
         },
       });
       setData(updated);
@@ -138,7 +148,9 @@ export default function TournamentCenterScreen() {
           </TouchableOpacity>
         </View>
         <Text style={styles.sub}>
-          {t.type.toUpperCase()} • {t.format.toUpperCase()} ({t.overs_per_innings} Ov) • {t.venue}
+          {t.type.toUpperCase()} • {t.format.toUpperCase()}
+          {t.match_type === 'test' ? ' TEST' : ` (${t.overs_per_innings} Ov)`} • {t.venue}
+          {t.compulsory_chase ? ' • Compulsory Chase' : ''}
         </Text>
         {isHost && (
           <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
@@ -252,27 +264,31 @@ export default function TournamentCenterScreen() {
         {tab === 'Point Table' && (
           <View style={styles.card}>
             <Text style={styles.sectionTitle}>
-              Points Table (Win: {t.points_win} | Tie: {t.points_tie} | NR: {t.points_nr})
+              Points: W {t.points_win} | L {t.points_loss ?? 0} | T {t.points_tie} | D {t.points_draw ?? 1} | NR {t.points_nr}
             </Text>
             <View style={styles.tableHeader}>
-              <Text style={[styles.th, { flex: 2.2, textAlign: 'left' }]}>Team</Text>
+              <Text style={[styles.th, { flex: 2.0, textAlign: 'left' }]}>Team</Text>
               <Text style={styles.th}>M</Text>
               <Text style={styles.th}>W</Text>
               <Text style={styles.th}>L</Text>
+              <Text style={styles.th}>T</Text>
+              <Text style={styles.th}>D</Text>
               <Text style={styles.th}>Pts</Text>
-              <Text style={[styles.th, { flex: 1.2 }]}>NRR</Text>
+              <Text style={[styles.th, { flex: 1.15 }]}>NRR</Text>
             </View>
             {data.pointsTable.map((r: any, idx: number) => (
               <View key={r.teamId} style={styles.tableRow}>
-                <View style={{ flex: 2.2, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <View style={{ flex: 2.0, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                   <Text style={{ fontSize: 12, color: Colors.cbTextMuted, width: 16 }}>{idx + 1}</Text>
                   <TeamLink teamId={r.teamId} label={r.shortName} />
                 </View>
                 <Text style={styles.td}>{r.played}</Text>
                 <Text style={styles.td}>{r.won}</Text>
                 <Text style={styles.td}>{r.lost}</Text>
+                <Text style={styles.td}>{r.tied || 0}</Text>
+                <Text style={styles.td}>{r.drawn || 0}</Text>
                 <Text style={[styles.td, { fontWeight: '800', color: Colors.cbGreenDark }]}>{r.points}</Text>
-                <Text style={[styles.td, { flex: 1.2 }]}>
+                <Text style={[styles.td, { flex: 1.15 }]}>
                   {r.nrr >= 0 ? `+${r.nrr.toFixed(3)}` : r.nrr.toFixed(3)}
                 </Text>
               </View>
@@ -370,13 +386,37 @@ export default function TournamentCenterScreen() {
       <Modal visible={editOpen} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <Text style={styles.sectionTitle}>Tournament Points System</Text>
-            <Text style={styles.metaText}>Points per Win</Text>
-            <TextInput style={styles.input} keyboardType="numeric" value={ptsWin} onChangeText={setPtsWin} />
-            <Text style={styles.metaText}>Points per Tie</Text>
-            <TextInput style={styles.input} keyboardType="numeric" value={ptsTie} onChangeText={setPtsTie} />
-            <Text style={styles.metaText}>Points per No Result</Text>
-            <TextInput style={styles.input} keyboardType="numeric" value={ptsNr} onChangeText={setPtsNr} />
+            <Text style={styles.sectionTitle}>Tournament Rules & Points System</Text>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.metaText}>Win</Text>
+                <TextInput style={styles.input} keyboardType="numeric" value={ptsWin} onChangeText={setPtsWin} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.metaText}>Loss</Text>
+                <TextInput style={styles.input} keyboardType="numeric" value={ptsLoss} onChangeText={setPtsLoss} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.metaText}>Tie</Text>
+                <TextInput style={styles.input} keyboardType="numeric" value={ptsTie} onChangeText={setPtsTie} />
+              </View>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.metaText}>Draw</Text>
+                <TextInput style={styles.input} keyboardType="numeric" value={ptsDraw} onChangeText={setPtsDraw} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.metaText}>No Result</Text>
+                <TextInput style={styles.input} keyboardType="numeric" value={ptsNr} onChangeText={setPtsNr} />
+              </View>
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 }}>
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: Colors.cbText, flex: 1 }}>
+                Compulsory Chase (Tie = Bat 1st Wins)
+              </Text>
+              <Switch value={compulsoryChase} onValueChange={setCompulsoryChase} trackColor={{ true: Colors.cbGreen }} />
+            </View>
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
               <TouchableOpacity style={styles.cancelBtn} onPress={() => setEditOpen(false)}>
                 <Text style={{ fontWeight: '700' }}>Cancel</Text>

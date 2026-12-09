@@ -42,6 +42,84 @@ export function TeamSearchAndCreate({
   const [captainEmail, setCaptainEmail] = useState('');
   const [captainName, setCaptainName] = useState('');
 
+  // Inline squad builder right after creating an uncreated team
+  const [memberEmail, setMemberEmail] = useState('');
+  const [memberName, setMemberName] = useState('');
+  const [memberBat, setMemberBat] = useState<'right' | 'left'>('right');
+  const [memberBowlArm, setMemberBowlArm] = useState<'right' | 'left'>('right');
+  const [memberRole, setMemberRole] = useState('Batter');
+  const [matchedMemberUser, setMatchedMemberUser] = useState<any | null>(null);
+  const [addedMembers, setAddedMembers] = useState<any[]>([]);
+  const [addingMember, setAddingMember] = useState(false);
+
+  useEffect(() => {
+    if (!createdTeam) return;
+    const trimmed = memberEmail.trim();
+    if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setMatchedMemberUser(null);
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      try {
+        const res = await apiRequest<{ found: boolean; user: any | null }>(
+          `/api/users/lookup?email=${encodeURIComponent(trimmed)}`
+        );
+        if (cancelled) return;
+        if (res.found && res.user) {
+          setMatchedMemberUser(res.user);
+          setMemberName(res.user.name || '');
+          setMemberBat(res.user.batting_hand === 'left' ? 'left' : 'right');
+          setMemberBowlArm(res.user.bowling_arm === 'left' ? 'left' : 'right');
+          setMemberRole(res.user.playing_role || 'Batter');
+        } else {
+          setMatchedMemberUser(null);
+        }
+      } catch {
+        if (!cancelled) setMatchedMemberUser(null);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [memberEmail, createdTeam?.id]);
+
+  const handleAddMemberInline = async () => {
+    if (!createdTeam) return;
+    if (!memberEmail.trim() && !memberName.trim()) {
+      Alert.alert('Player Details', 'Enter registered Email ID or player name.');
+      return;
+    }
+    setAddingMember(true);
+    try {
+      const res = await apiRequest<{ member: any }>(`/api/teams/${createdTeam.id}/members`, {
+        method: 'POST',
+        body: {
+          email: memberEmail.trim() || undefined,
+          name: matchedMemberUser ? matchedMemberUser.name : memberName.trim() || undefined,
+          batting_hand: matchedMemberUser ? matchedMemberUser.batting_hand : memberBat,
+          bowling_arm: matchedMemberUser ? matchedMemberUser.bowling_arm : memberBowlArm,
+          bowling_style: matchedMemberUser ? matchedMemberUser.bowling_style : 'Medium Fast',
+          playing_role: matchedMemberUser ? matchedMemberUser.playing_role : memberRole,
+        },
+      });
+      setAddedMembers((prev) => [...prev, res.member]);
+      setTeams((prev) =>
+        prev.map((t) =>
+          t.id === createdTeam.id ? { ...t, member_count: (t.member_count || 0) + 1 } : t
+        )
+      );
+      setMemberEmail('');
+      setMemberName('');
+      setMatchedMemberUser(null);
+    } catch (err: any) {
+      Alert.alert('Add Player Failed', err.message || 'Could not add player');
+    } finally {
+      setAddingMember(false);
+    }
+  };
+
   const loadTeams = async (q = search) => {
     try {
       const res = await apiRequest<{ teams: any[] }>(`/api/teams?q=${encodeURIComponent(q)}`);
@@ -167,11 +245,83 @@ export function TeamSearchAndCreate({
         <View style={styles.overlay}>
           <View style={styles.modalCard}>
             {createdTeam ? (
-              <>
+              <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
                 <Text style={styles.modalTitle}>{createdTeam.name} Created</Text>
                 <Text style={styles.teamMeta}>
-                  Send invite links so the Captain and Players can join and update squad details.
+                  Add all team members below (registered users auto-lock roles by Email ID), then tap Done.
                 </Text>
+
+                {/* Inline Add Players to Newly Created Team */}
+                <View style={styles.linkBox}>
+                  <Text style={styles.linkLabel}>
+                    Add Team Members ({addedMembers.length} added here)
+                  </Text>
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Player Email ID (if on CriSco)"
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    value={memberEmail}
+                    onChangeText={setMemberEmail}
+                  />
+                  {matchedMemberUser && (
+                    <Text style={{ fontSize: 11.5, color: Colors.cbGreenDark, fontWeight: '700' }}>
+                      Registered: {matchedMemberUser.name} ({matchedMemberUser.playing_role}) — Roles Frozen
+                    </Text>
+                  )}
+                  <TextInput
+                    style={[
+                      styles.input,
+                      matchedMemberUser && { backgroundColor: '#EEF2F6', color: Colors.cbTextMuted },
+                    ]}
+                    editable={!matchedMemberUser}
+                    placeholder="Player Name (for unregistered guest)"
+                    value={memberName}
+                    onChangeText={setMemberName}
+                  />
+                  {!matchedMemberUser && (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                      {['Batter', 'Bowler', 'Batting Allrounder', 'WK-Batter'].map((r) => (
+                        <TouchableOpacity
+                          key={r}
+                          style={[
+                            styles.miniChip,
+                            memberRole === r && { backgroundColor: Colors.cbHero, borderColor: Colors.cbHero },
+                          ]}
+                          onPress={() => setMemberRole(r)}
+                        >
+                          <Text
+                            style={[
+                              styles.miniChipText,
+                              memberRole === r && { color: '#FFFFFF' },
+                            ]}
+                          >
+                            {r}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  )}
+                  <TouchableOpacity
+                    style={[styles.shareBtn, { backgroundColor: Colors.cbHero }]}
+                    disabled={addingMember}
+                    onPress={handleAddMemberInline}
+                  >
+                    <Ionicons name="person-add-outline" size={15} color="#FFFFFF" />
+                    <Text style={styles.shareBtnText}>
+                      {addingMember ? 'Adding...' : 'Add Player to Team'}
+                    </Text>
+                  </TouchableOpacity>
+                  {addedMembers.length > 0 && (
+                    <View style={{ marginTop: 6, gap: 3 }}>
+                      {addedMembers.map((m: any) => (
+                        <Text key={m.id} style={{ fontSize: 12, color: Colors.cbText, fontWeight: '600' }}>
+                          • {m.formattedName || m.display_name} ({m.playing_role})
+                        </Text>
+                      ))}
+                    </View>
+                  )}
+                </View>
 
                 <View style={styles.linkBox}>
                   <Text style={styles.linkLabel}>Captain Invite Link</Text>
@@ -218,11 +368,12 @@ export function TeamSearchAndCreate({
                   onPress={() => {
                     setCreateOpen(false);
                     setCreatedTeam(null);
+                    setAddedMembers([]);
                   }}
                 >
                   <Text style={styles.doneBtnText}>Done</Text>
                 </TouchableOpacity>
-              </>
+              </ScrollView>
             ) : (
               <ScrollView>
                 <Text style={styles.modalTitle}>Create New Team</Text>
@@ -342,4 +493,13 @@ const styles = StyleSheet.create({
   shareBtnText: { color: '#FFFFFF', fontWeight: '800', fontSize: 12.5 },
   doneBtn: { backgroundColor: Colors.cbDarkBar, paddingVertical: 12, borderRadius: 8, alignItems: 'center', marginTop: 14 },
   doneBtnText: { color: '#FFFFFF', fontWeight: '800', fontSize: 14 },
+  miniChip: {
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    borderRadius: 12,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    backgroundColor: '#FFFFFF',
+  },
+  miniChipText: { fontSize: 11, fontWeight: '700', color: Colors.cbText },
 });

@@ -6,6 +6,13 @@ import { apiRequest } from '../../src/services/api';
 import { TeamSearchAndCreate } from '../../src/components/TeamPickerModal';
 
 const OVERS_PRESETS = ['5', '6', '8', '10', '15', '20', '50'];
+const FOLLOW_ON_PRESETS = [
+  { label: '200 (5-Day)', val: '200' },
+  { label: '150 (3-4 Day)', val: '150' },
+  { label: '100 (2-Day)', val: '100' },
+  { label: '75 (1-Day)', val: '75' },
+  { label: 'Any Lead', val: '1' },
+];
 
 export default function CreateMatchScreen() {
   const { tournamentId } = useLocalSearchParams<{ tournamentId?: string }>();
@@ -14,7 +21,10 @@ export default function CreateMatchScreen() {
   const [teamAId, setTeamAId] = useState('');
   const [teamBId, setTeamBId] = useState('');
   const [format, setFormat] = useState<'pro' | 'gully'>('pro');
+  const [matchType, setMatchType] = useState<'limited' | 'test'>('limited');
   const [overs, setOvers] = useState('10');
+  const [followOnMargin, setFollowOnMargin] = useState('200');
+  const [compulsoryChase, setCompulsoryChase] = useState(false);
   const [title, setTitle] = useState('');
   const [venue, setVenue] = useState('');
   const [umpires, setUmpires] = useState('');
@@ -33,7 +43,10 @@ export default function CreateMatchScreen() {
           title: title.trim() || undefined,
           matchesCount: 1,
           format,
-          oversPerInnings: Number(overs) || 10,
+          matchType: format === 'pro' ? matchType : 'limited',
+          oversPerInnings: matchType === 'test' ? 90 : Number(overs) || 10,
+          followOnThreshold: matchType === 'test' ? Number(followOnMargin) || 200 : 200,
+          compulsoryChase: matchType === 'limited' ? compulsoryChase : false,
           teamAId,
           teamBId,
           venue: venue.trim() || 'Local Cricket Ground',
@@ -69,7 +82,10 @@ export default function CreateMatchScreen() {
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.modeBtn, format === 'gully' && styles.modeBtnActive]}
-              onPress={() => setFormat('gully')}
+              onPress={() => {
+                setFormat('gully');
+                setMatchType('limited');
+              }}
             >
               <Text style={[styles.modeTitle, format === 'gully' && { color: '#FFFFFF' }]}>Gully / Turf</Text>
               <Text style={[styles.modeSub, format === 'gully' && { color: '#CCFBF1' }]}>
@@ -77,6 +93,36 @@ export default function CreateMatchScreen() {
               </Text>
             </TouchableOpacity>
           </View>
+
+          {format === 'pro' && (
+            <>
+              <Text style={styles.label}>Match Structure</Text>
+              <View style={styles.row}>
+                <TouchableOpacity
+                  style={[styles.modeBtn, matchType === 'limited' && styles.modeBtnActive]}
+                  onPress={() => setMatchType('limited')}
+                >
+                  <Text style={[styles.modeTitle, matchType === 'limited' && { color: '#FFFFFF' }]}>
+                    Limited Overs
+                  </Text>
+                  <Text style={[styles.modeSub, matchType === 'limited' && { color: '#CCFBF1' }]}>
+                    1 Innings / Side + Super Over
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.modeBtn, matchType === 'test' && styles.modeBtnActive]}
+                  onPress={() => setMatchType('test')}
+                >
+                  <Text style={[styles.modeTitle, matchType === 'test' && { color: '#FFFFFF' }]}>
+                    Test Match
+                  </Text>
+                  <Text style={[styles.modeSub, matchType === 'test' && { color: '#CCFBF1' }]}>
+                    2 Innings / Side + Follow-On
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </>
+          )}
 
           <Text style={styles.label}>Match Title (optional)</Text>
           <TextInput
@@ -87,26 +133,61 @@ export default function CreateMatchScreen() {
             onChangeText={setTitle}
           />
 
-          <Text style={styles.label}>Overs per Innings</Text>
-          <View style={styles.presetRow}>
-            {OVERS_PRESETS.map((ov) => (
-              <TouchableOpacity
-                key={ov}
-                style={[styles.presetChip, overs === ov && styles.presetChipActive]}
-                onPress={() => setOvers(ov)}
-              >
-                <Text style={[styles.presetText, overs === ov && styles.presetTextActive]}>{ov} Ov</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-          <TextInput
-            style={[styles.input, cleanInputStyle]}
-            keyboardType="numeric"
-            placeholder="Custom overs"
-            placeholderTextColor="#94A3B8"
-            value={overs}
-            onChangeText={setOvers}
-          />
+          {matchType === 'test' ? (
+            <>
+              <Text style={styles.label}>Follow-On Lead Requirement</Text>
+              <View style={styles.presetRow}>
+                {FOLLOW_ON_PRESETS.map((fp) => (
+                  <TouchableOpacity
+                    key={fp.val}
+                    style={[styles.presetChip, followOnMargin === fp.val && styles.presetChipActive]}
+                    onPress={() => setFollowOnMargin(fp.val)}
+                  >
+                    <Text style={[styles.presetText, followOnMargin === fp.val && styles.presetTextActive]}>
+                      {fp.label}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </>
+          ) : (
+            <>
+              <Text style={styles.label}>Overs per Innings</Text>
+              <View style={styles.presetRow}>
+                {OVERS_PRESETS.map((ov) => (
+                  <TouchableOpacity
+                    key={ov}
+                    style={[styles.presetChip, overs === ov && styles.presetChipActive]}
+                    onPress={() => setOvers(ov)}
+                  >
+                    <Text style={[styles.presetText, overs === ov && styles.presetTextActive]}>{ov} Ov</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              <TextInput
+                style={[styles.input, cleanInputStyle]}
+                keyboardType="numeric"
+                placeholder="Custom overs"
+                placeholderTextColor="#94A3B8"
+                value={overs}
+                onChangeText={setOvers}
+              />
+
+              <View style={styles.switchRow}>
+                <View style={{ flex: 1, marginRight: 10 }}>
+                  <Text style={styles.switchLabel}>Compulsory Chase Format</Text>
+                  <Text style={{ fontSize: 11.5, color: Colors.cbTextMuted }}>
+                    If scores tie at the end of 2nd innings, team batting first wins automatically
+                  </Text>
+                </View>
+                <Switch
+                  value={compulsoryChase}
+                  onValueChange={setCompulsoryChase}
+                  trackColor={{ true: Colors.cbGreen }}
+                />
+              </View>
+            </>
+          )}
 
           <TeamSearchAndCreate
             label="Team A (Search or Create)"
@@ -162,7 +243,7 @@ export default function CreateMatchScreen() {
           ) : null}
 
           <TouchableOpacity style={styles.createBtn} activeOpacity={0.88} onPress={handleCreate}>
-            <Text style={styles.createBtnText}>Continue to Toss</Text>
+            <Text style={styles.createBtnText}>Continue to Lineups & Toss</Text>
           </TouchableOpacity>
         </View>
       </View>

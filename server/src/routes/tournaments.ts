@@ -87,15 +87,18 @@ const createTournamentSchema = z.object({
   name: z.string().min(2).max(100),
   type: z.enum(['tournament', 'series']).optional(),
   format: z.enum(['pro', 'gully']).default('pro'),
+  matchType: z.enum(['limited', 'test']).default('limited'),
   oversPerInnings: z.number().int().min(1).max(90).default(20),
   matchesCount: z.number().int().min(1).max(20).optional(),
   startDate: z.string().default(() => new Date().toISOString().slice(0, 10)),
   endDate: z.string().optional(),
   venue: z.string().max(120).default('City Cricket Ground'),
-  pointsWin: z.number().int().min(0).max(10).default(2),
-  pointsLoss: z.number().int().min(0).max(10).default(0),
-  pointsTie: z.number().int().min(0).max(10).default(1),
-  pointsNr: z.number().int().min(0).max(10).default(1),
+  pointsWin: z.number().int().min(0).max(20).default(2),
+  pointsLoss: z.number().int().min(-10).max(20).default(0),
+  pointsTie: z.number().int().min(0).max(20).default(1),
+  pointsDraw: z.number().int().min(0).max(20).default(1),
+  pointsNr: z.number().int().min(0).max(20).default(1),
+  compulsoryChase: z.boolean().default(false),
   teamIds: z.array(z.string()).min(2),
   autoSchedule: z.boolean().default(true),
 });
@@ -108,18 +111,20 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
   }
   const d = parsed.data;
   const resolvedType = d.type ?? (d.teamIds.length === 2 ? 'series' : 'tournament');
+  const resolvedMatchType = d.format === 'pro' ? d.matchType : 'limited';
   const id = `tour_${crypto.randomUUID().slice(0, 10)}`;
   const now = new Date().toISOString();
 
   db.prepare(
-    `INSERT INTO tournaments (id, host_id, name, type, format, overs_per_innings, start_date, end_date, venue, points_win, points_loss, points_tie, points_nr, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ongoing', ?)`
+    `INSERT INTO tournaments (id, host_id, name, type, format, match_type, overs_per_innings, start_date, end_date, venue, points_win, points_loss, points_tie, points_draw, points_nr, compulsory_chase, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ongoing', ?)`
   ).run(
     id,
     req.user!.userId,
     d.name.trim(),
     resolvedType,
     d.format,
+    resolvedMatchType,
     d.oversPerInnings,
     d.startDate,
     d.endDate || '',
@@ -127,7 +132,9 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
     d.pointsWin,
     d.pointsLoss,
     d.pointsTie,
+    d.pointsDraw,
     d.pointsNr,
+    d.compulsoryChase ? 1 : 0,
     now
   );
 
@@ -197,8 +204,8 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
         .slice(0, 10);
       const isFinalMatch = idx === pairs.length - 1 ? 1 : 0;
       db.prepare(
-        `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, overs_per_innings, team_a_id, team_b_id, venue, match_date, match_time, status, current_innings, is_final, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '04:00 PM', 'upcoming', 1, ?, ?)`
+        `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, compulsory_chase, team_a_id, team_b_id, venue, match_date, match_time, status, current_innings, is_final, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '04:00 PM', 'upcoming', 1, ?, ?)`
       ).run(
         mId,
         req.user!.userId,
@@ -207,7 +214,9 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
         matchNum,
         `${teamA.name} vs ${teamB.name}, Match ${matchNum}`,
         d.format,
+        resolvedMatchType,
         d.oversPerInnings,
+        d.compulsoryChase ? 1 : 0,
         teamA.id,
         teamB.id,
         d.venue,
@@ -235,19 +244,38 @@ tournamentsRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) =>
     res.status(403).json({ error: 'Only the host can edit tournament settings' });
     return;
   }
-  const { name, oversPerInnings, pointsWin, pointsLoss, pointsTie, pointsNr, venue, status } = req.body;
+  const {
+    name,
+    oversPerInnings,
+    pointsWin,
+    pointsLoss,
+    pointsTie,
+    pointsDraw,
+    pointsNr,
+    compulsoryChase,
+    venue,
+    status,
+  } = req.body;
   db.prepare(
-    `UPDATE tournaments SET name = ?, overs_per_innings = ?, points_win = ?, points_loss = ?, points_tie = ?, points_nr = ?, venue = ?, status = ? WHERE id = ?`
+    `UPDATE tournaments SET name = ?, overs_per_innings = ?, points_win = ?, points_loss = ?, points_tie = ?, points_draw = ?, points_nr = ?, compulsory_chase = ?, venue = ?, status = ? WHERE id = ?`
   ).run(
     name ?? t.name,
     oversPerInnings ?? t.overs_per_innings,
     pointsWin ?? t.points_win,
     pointsLoss ?? t.points_loss,
     pointsTie ?? t.points_tie,
+    pointsDraw ?? t.points_draw ?? 1,
     pointsNr ?? t.points_nr,
+    compulsoryChase !== undefined ? (compulsoryChase ? 1 : 0) : t.compulsory_chase ?? 0,
     venue ?? t.venue,
     status ?? t.status,
     id
   );
+  if (compulsoryChase !== undefined) {
+    db.prepare(`UPDATE matches SET compulsory_chase = ? WHERE tournament_id = ?`).run(
+      compulsoryChase ? 1 : 0,
+      id
+    );
+  }
   res.json(computeTournamentDetails(id));
 });

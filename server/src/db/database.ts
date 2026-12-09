@@ -127,6 +127,7 @@ export function initSchema(): void {
       name TEXT NOT NULL,
       type TEXT NOT NULL DEFAULT 'tournament' CHECK(type IN ('tournament','series')),
       format TEXT NOT NULL DEFAULT 'pro' CHECK(format IN ('pro','gully')),
+      match_type TEXT NOT NULL DEFAULT 'limited' CHECK(match_type IN ('limited','test')),
       overs_per_innings INTEGER NOT NULL DEFAULT 20,
       start_date TEXT NOT NULL,
       end_date TEXT DEFAULT '',
@@ -134,7 +135,9 @@ export function initSchema(): void {
       points_win INTEGER NOT NULL DEFAULT 2,
       points_loss INTEGER NOT NULL DEFAULT 0,
       points_tie INTEGER NOT NULL DEFAULT 1,
+      points_draw INTEGER NOT NULL DEFAULT 1,
       points_nr INTEGER NOT NULL DEFAULT 1,
+      compulsory_chase INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'ongoing' CHECK(status IN ('upcoming','ongoing','completed')),
       mot_player_key TEXT DEFAULT '',
       created_at TEXT NOT NULL,
@@ -158,7 +161,12 @@ export function initSchema(): void {
       match_number INTEGER DEFAULT 1,
       title TEXT NOT NULL,
       format TEXT NOT NULL DEFAULT 'pro' CHECK(format IN ('pro','gully')),
+      match_type TEXT NOT NULL DEFAULT 'limited' CHECK(match_type IN ('limited','test')),
       overs_per_innings INTEGER NOT NULL DEFAULT 20,
+      follow_on_threshold INTEGER NOT NULL DEFAULT 200,
+      follow_on_enforced INTEGER DEFAULT 0,
+      tie_decision_pending INTEGER DEFAULT 0,
+      compulsory_chase INTEGER DEFAULT 0,
       team_a_id TEXT NOT NULL,
       team_b_id TEXT NOT NULL,
       toss_winner_id TEXT DEFAULT '',
@@ -218,6 +226,7 @@ export function initSchema(): void {
       last_bowler_key TEXT DEFAULT '',
       awaiting_next_batter INTEGER DEFAULT 0,
       is_completed INTEGER DEFAULT 0,
+      is_super_over INTEGER DEFAULT 0,
       PRIMARY KEY (match_id, innings_number),
       FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
     );
@@ -459,6 +468,40 @@ export function initSchema(): void {
         COMMIT;
         PRAGMA foreign_keys = ON;
       `);
+    }
+
+    // Feature migrations: Test match, Follow-On, Super Over, Draw points, Compulsory Chase
+    const tournColsNow = db.prepare(`PRAGMA table_info(tournaments)`).all() as any[];
+    if (!tournColsNow.some((c) => c.name === 'points_draw')) {
+      db.exec(`ALTER TABLE tournaments ADD COLUMN points_draw INTEGER NOT NULL DEFAULT 1`);
+    }
+    if (!tournColsNow.some((c) => c.name === 'compulsory_chase')) {
+      db.exec(`ALTER TABLE tournaments ADD COLUMN compulsory_chase INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!tournColsNow.some((c) => c.name === 'match_type')) {
+      db.exec(`ALTER TABLE tournaments ADD COLUMN match_type TEXT NOT NULL DEFAULT 'limited'`);
+    }
+
+    const matchColsNow = db.prepare(`PRAGMA table_info(matches)`).all() as any[];
+    if (!matchColsNow.some((c) => c.name === 'match_type')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN match_type TEXT NOT NULL DEFAULT 'limited'`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'follow_on_threshold')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN follow_on_threshold INTEGER NOT NULL DEFAULT 200`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'follow_on_enforced')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN follow_on_enforced INTEGER DEFAULT 0`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'tie_decision_pending')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN tie_decision_pending INTEGER DEFAULT 0`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'compulsory_chase')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN compulsory_chase INTEGER DEFAULT 0`);
+    }
+
+    const innColsNow = db.prepare(`PRAGMA table_info(match_innings_state)`).all() as any[];
+    if (!innColsNow.some((c) => c.name === 'is_super_over')) {
+      db.exec(`ALTER TABLE match_innings_state ADD COLUMN is_super_over INTEGER DEFAULT 0`);
     }
   } catch {
     db.exec(`PRAGMA foreign_keys = ON;`);
