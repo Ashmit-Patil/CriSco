@@ -570,7 +570,17 @@ export function computeInnings(
 
     let label = String(b.total_runs);
     if (b.is_wicket && b.wicket_type !== 'retired_hurt' && b.wicket_type !== 'retired_declared') {
-      label = b.total_runs > 0 ? `W+${b.total_runs}` : 'W';
+      if (b.extra_type === 'wide') {
+        label = b.total_runs > 1 ? `Wd+${b.total_runs - 1}+W` : 'Wd+W';
+      } else if (b.extra_type === 'noball') {
+        label = b.runs_scored > 0 ? `Nb+${b.runs_scored}+W` : 'Nb+W';
+      } else if (b.extra_type === 'bye') {
+        label = `B${b.extra_runs}+W`;
+      } else if (b.extra_type === 'legbye') {
+        label = `LB${b.extra_runs}+W`;
+      } else {
+        label = b.total_runs > 0 ? `${b.total_runs}+W` : 'W';
+      }
     } else if (b.extra_type === 'wide') {
       label = b.total_runs > 1 ? `Wd${b.total_runs}` : 'Wd';
     } else if (b.extra_type === 'noball') {
@@ -1248,10 +1258,25 @@ export function generateBallCommentary(params: {
       return `${params.bowlerName} to ${params.strikerName}, OUT! LBW, trapped right in front!`;
     }
     if (params.wicketType === 'stumped') {
-      return `${params.bowlerName} to ${params.strikerName}, OUT! Stumped by ${params.fielderName || 'keeper'}!`;
+      const wdPrefix = params.extraType === 'wide' ? 'WIDE + ' : '';
+      return `${params.bowlerName} to ${params.strikerName}, ${wdPrefix}OUT! Stumped by ${params.fielderName || 'keeper'}!`;
     }
     if (params.wicketType === 'run_out') {
-      return `${params.bowlerName} to ${params.strikerName}, OUT! Run out by ${params.fielderName || 'fielder'}${zoneText}${halfText}!`;
+      let runPrefix = '';
+      if (params.extraType === 'wide') {
+        const extra = params.extraRuns > 1 ? ` + ${params.extraRuns - 1} run(s)` : '';
+        runPrefix = `WIDE${extra} + `;
+      } else if (params.extraType === 'noball') {
+        const extra = params.runsScored > 0 ? ` + ${params.runsScored} run(s)` : '';
+        runPrefix = `NO BALL${extra} + `;
+      } else if (params.extraType === 'bye') {
+        runPrefix = `${params.extraRuns} bye(s) + `;
+      } else if (params.extraType === 'legbye') {
+        runPrefix = `${params.extraRuns} leg bye(s) + `;
+      } else if (params.runsScored > 0) {
+        runPrefix = `${params.runsScored} run${params.runsScored > 1 ? 's' : ''} + `;
+      }
+      return `${params.bowlerName} to ${params.strikerName}, ${runPrefix}OUT! Run out by ${params.fielderName || 'fielder'}${zoneText}${halfText}!`;
     }
     if (params.wicketType === 'retired_hurt') {
       return `${params.strikerName} retires hurt and leaves the crease.`;

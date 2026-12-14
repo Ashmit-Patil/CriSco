@@ -101,6 +101,8 @@ export function ScorerConsole({
   const [outFielderName, setOutFielderName] = useState('');
   const [outAssistKey, setOutAssistKey] = useState('');
   const [outDismissedKey, setOutDismissedKey] = useState('');
+  const [outRuns, setOutRuns] = useState(0);
+  const [outExtraMode, setOutExtraMode] = useState<ExtraMode>('none');
   const [runoutEnd, setRunoutEnd] = useState<'batsman_end' | 'bowler_end'>('batsman_end');
   const [directThrow, setDirectThrow] = useState(true);
 
@@ -260,13 +262,34 @@ export function ScorerConsole({
       return;
     }
 
-    const fObj = bowlingSquad.find((s: any) => s.player_key === outFielderKey);
-    const aObj = bowlingSquad.find((s: any) => s.player_key === outAssistKey);
+    const fObj = bowlingFielders.find((s: any) => s.player_key === outFielderKey);
+    const aObj = bowlingFielders.find((s: any) => s.player_key === outAssistKey);
+
+    const activeOutRuns = outType === 'run_out' ? Math.max(0, outRuns) : 0;
+    const effectiveExtra: ExtraMode =
+      outType === 'run_out'
+        ? outExtraMode
+        : outExtraMode === 'noball' || outExtraMode === 'wide'
+        ? outExtraMode
+        : 'none';
+
+    let runsScored = 0;
+    let extraRuns = 0;
+    if (effectiveExtra === 'wide') {
+      extraRuns = 1 + activeOutRuns;
+    } else if (effectiveExtra === 'noball') {
+      runsScored = activeOutRuns;
+      extraRuns = 1;
+    } else if (effectiveExtra === 'bye' || effectiveExtra === 'legbye') {
+      extraRuns = Math.max(1, activeOutRuns);
+    } else {
+      runsScored = activeOutRuns;
+    }
 
     const payload = {
-      runsScored: 0,
-      extraType: extraMode === 'noball' || extraMode === 'wide' ? extraMode : 'none',
-      extraRuns: extraMode === 'noball' || extraMode === 'wide' ? 1 : 0,
+      runsScored,
+      extraType: effectiveExtra,
+      extraRuns,
       isWicket: true,
       wicketType: outType,
       dismissedKey: outDismissedKey || crease?.striker?.playerKey,
@@ -279,9 +302,17 @@ export function ScorerConsole({
       halfCriss,
     };
 
+    const runSummary =
+      outType === 'run_out' && (runsScored > 0 || extraRuns > 0)
+        ? `${effectiveExtra !== 'none' ? `${effectiveExtra.toUpperCase()} ` : ''}${
+            runsScored || extraRuns
+          } + Run Out`
+        : `OUT (${outType.replace('_', ' ')})`;
+
     setOutModalVisible(false);
+    setOutRuns(0);
     if (isPro && (outType === 'caught' || outType === 'run_out')) {
-      setPendingProBall({ label: `OUT (${outType.replace('_', ' ')})`, payload });
+      setPendingProBall({ label: runSummary, payload });
       return;
     }
     await submitBallFinal(payload);
@@ -913,6 +944,8 @@ export function ScorerConsole({
             style={[styles.circleBtn, styles.circleBtnOut]}
             onPress={() => {
               setOutDismissedKey(crease?.striker?.playerKey || '');
+              setOutRuns(0);
+              setOutExtraMode(extraMode);
               setOutModalVisible(true);
             }}
           >
@@ -1061,42 +1094,92 @@ export function ScorerConsole({
       <Modal visible={outModalVisible} transparent animationType="slide">
         <View style={styles.modalOverlay}>
           <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Wicket</Text>
-            <View style={styles.outTypesWrap}>
-              {(
-                [
-                  ['bowled', 'Bowled'],
-                  ['lbw', 'LBW'],
-                  ['stumped', 'Stumped'],
-                  ['caught', 'Catch'],
-                  ['run_out', 'Run Out'],
-                  ['hit_wicket', 'Hit Wicket'],
-                  ['retired_hurt', 'Retired Hurt'],
-                  ['retired_declared', 'Retired Out'],
-                ] as const
-              ).map(([k, lbl]) => (
-                <TouchableOpacity
-                  key={k}
-                  style={[styles.outChip, outType === k && styles.outChipActive]}
-                  onPress={() => setOutType(k)}
-                >
-                  <Text style={styles.outChipText}>{lbl}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <Text style={styles.modalTitle}>Wicket</Text>
+              <View style={styles.outTypesWrap}>
+                {(
+                  [
+                    ['bowled', 'Bowled'],
+                    ['lbw', 'LBW'],
+                    ['stumped', 'Stumped'],
+                    ['caught', 'Catch'],
+                    ['run_out', 'Run Out'],
+                    ['hit_wicket', 'Hit Wicket'],
+                    ['retired_hurt', 'Retired Hurt'],
+                    ['retired_declared', 'Retired Out'],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <TouchableOpacity
+                    key={k}
+                    style={[styles.outChip, outType === k && styles.outChipActive]}
+                    onPress={() => setOutType(k)}
+                  >
+                    <Text style={styles.outChipText}>{lbl}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
 
-            <Text style={styles.modalLabel}>Batter Out</Text>
-            <View style={styles.outTypesWrap}>
-              {[crease?.striker, crease?.nonStriker].filter(Boolean).map((b: any) => (
-                <TouchableOpacity
-                  key={b.playerKey}
-                  style={[styles.outChip, outDismissedKey === b.playerKey && styles.outChipActive]}
-                  onPress={() => setOutDismissedKey(b.playerKey)}
-                >
-                  <Text style={styles.outChipText}>{b.name}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+              <Text style={styles.modalLabel}>Batter Out</Text>
+              <View style={styles.outTypesWrap}>
+                {[crease?.striker, crease?.nonStriker].filter(Boolean).map((b: any) => (
+                  <TouchableOpacity
+                    key={b.playerKey}
+                    style={[styles.outChip, outDismissedKey === b.playerKey && styles.outChipActive]}
+                    onPress={() => setOutDismissedKey(b.playerKey)}
+                  >
+                    <Text style={styles.outChipText}>{b.name}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {outType === 'run_out' && (
+                <>
+                  <Text style={styles.modalLabel}>Runs Completed Before Run Out</Text>
+                  <View style={styles.outTypesWrap}>
+                    {[0, 1, 2, 3, 4].map((rVal) => (
+                      <TouchableOpacity
+                        key={`ro_r_${rVal}`}
+                        style={[styles.outChip, outRuns === rVal && styles.outChipActive]}
+                        onPress={() => setOutRuns(rVal)}
+                      >
+                        <Text style={styles.outChipText}>{rVal}</Text>
+                      </TouchableOpacity>
+                    ))}
+                    <TouchableOpacity
+                      style={styles.outChip}
+                      onPress={() => setOutRuns((prev) => Math.min(7, prev + 1))}
+                    >
+                      <Text style={styles.outChipText}>+1 ({outRuns})</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <Text style={styles.modalLabel}>Extra Type (if any)</Text>
+                  <View style={styles.outTypesWrap}>
+                    {(
+                      [
+                        ['none', 'Bat Runs'],
+                        ['bye', 'Bye'],
+                        ['legbye', 'Leg Bye'],
+                        ['wide', 'Wide'],
+                        ['noball', 'No Ball'],
+                      ] as const
+                    ).map(([ek, elbl]) => (
+                      <TouchableOpacity
+                        key={`ro_e_${ek}`}
+                        style={[styles.outChip, outExtraMode === ek && styles.outChipActive]}
+                        onPress={() => {
+                          setOutExtraMode(ek);
+                          if ((ek === 'bye' || ek === 'legbye') && outRuns === 0) {
+                            setOutRuns(1);
+                          }
+                        }}
+                      >
+                        <Text style={styles.outChipText}>{elbl}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </>
+              )}
 
             {(outType === 'caught' || outType === 'stumped' || outType === 'run_out') && (
               <>
@@ -1187,14 +1270,19 @@ export function ScorerConsole({
               </>
             )}
 
-            <View style={styles.modalActions}>
-              <TouchableOpacity style={styles.modalCancelBtn} onPress={() => setOutModalVisible(false)}>
-                <Text style={styles.ctrlBtnText}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.modalConfirmBtn} onPress={handleConfirmOut}>
-                <Text style={styles.ctrlBtnText}>Confirm Out</Text>
-              </TouchableOpacity>
-            </View>
+              <View style={styles.modalActions}>
+                <TouchableOpacity style={styles.modalCancelBtn} onPress={() => setOutModalVisible(false)}>
+                  <Text style={styles.ctrlBtnText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.modalConfirmBtn} onPress={handleConfirmOut}>
+                  <Text style={styles.ctrlBtnText}>
+                    {outType === 'run_out' && (outRuns > 0 || outExtraMode !== 'none')
+                      ? `Confirm (${outExtraMode !== 'none' ? `${outExtraMode.toUpperCase()} ` : ''}${outRuns}+Out)`
+                      : 'Confirm Out'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
           </View>
         </View>
       </Modal>
