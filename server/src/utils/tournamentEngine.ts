@@ -6,6 +6,7 @@ export interface PointsTableRow {
   teamName: string;
   shortName: string;
   color: string;
+  groupName: string;
   played: number;
   won: number;
   lost: number;
@@ -50,6 +51,7 @@ export function computeTournamentDetails(tournamentId: string) {
       teamName: t.name,
       shortName: t.short_name,
       color: t.color,
+      groupName: t.group_name || 'Group A',
       played: 0,
       won: 0,
       lost: 0,
@@ -131,7 +133,10 @@ export function computeTournamentDetails(tournamentId: string) {
       matchNumber: m.match_number,
       title: m.title,
       format: m.format,
+      matchType: m.match_type || 'limited',
       oversPerInnings: m.overs_per_innings,
+      stage: m.stage || (m.is_final ? 'final' : 'league'),
+      groupName: m.group_name || '',
       status: m.status,
       venue: m.venue,
       matchDate: m.match_date,
@@ -145,19 +150,24 @@ export function computeTournamentDetails(tournamentId: string) {
         name: full.teamA.name,
         shortName: full.teamA.short_name,
         color: full.teamA.color,
-        score: full.innings.find((i) => i.battingTeamId === full.teamA.id) || null,
+        isTbc: Boolean(full.teamA.isTbc),
+        score: full.teamA.id ? full.innings.find((i) => i.battingTeamId === full.teamA.id) || null : null,
       },
       teamB: {
         id: full.teamB.id,
         name: full.teamB.name,
         shortName: full.teamB.short_name,
         color: full.teamB.color,
-        score: full.innings.find((i) => i.battingTeamId === full.teamB.id) || null,
+        isTbc: Boolean(full.teamB.isTbc),
+        score: full.teamB.id ? full.innings.find((i) => i.battingTeamId === full.teamB.id) || null : null,
       },
     });
 
-    // Points table updates only for completed matches
-    if (m.status === 'completed') {
+    const isGroupOrLeagueStage =
+      !m.stage || m.stage === 'league' || m.stage === 'group';
+
+    // Points table updates only for completed group/league matches (not knockouts/TBC)
+    if (m.status === 'completed' && isGroupOrLeagueStage && m.team_a_id && m.team_b_id) {
       const rowA = pointsMap.get(m.team_a_id);
       const rowB = pointsMap.get(m.team_b_id);
       if (rowA && rowB) {
@@ -319,6 +329,20 @@ export function computeTournamentDetails(tournamentId: string) {
     })
     .sort((a, b) => b.points - a.points || b.nrr - a.nrr || b.won - a.won);
 
+  // Build per-group standings for group-wise tournaments
+  const groupBuckets = new Map<string, PointsTableRow[]>();
+  for (const row of pointsTable) {
+    const g = row.groupName || 'Group A';
+    if (!groupBuckets.has(g)) groupBuckets.set(g, []);
+    groupBuckets.get(g)!.push(row);
+  }
+  const groupedPointsTables = Array.from(groupBuckets.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([groupName, rows]) => ({
+      groupName,
+      rows: [...rows].sort((a, b) => b.points - a.points || b.nrr - a.nrr || b.won - a.won),
+    }));
+
   const batList = Array.from(batAgg.values()).map((a) => {
     const dismissals = a.innings - a.notOuts;
     const avg = dismissals > 0 ? Number((a.runs / dismissals).toFixed(2)) : a.runs;
@@ -424,6 +448,7 @@ export function computeTournamentDetails(tournamentId: string) {
     teams: teamRows,
     matches: matchesSummary,
     pointsTable,
+    groupedPointsTables,
     stats,
     mvpStandings,
     manOfTheTournament: mvpStandings[0] || null,

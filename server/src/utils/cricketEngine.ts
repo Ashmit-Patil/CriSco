@@ -980,8 +980,22 @@ export function getFullMatchState(matchId: string) {
   const match = db.prepare(`SELECT * FROM matches WHERE id = ?`).get(matchId) as any;
   if (!match) return null;
 
-  const teamA = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(match.team_a_id) as any;
-  const teamB = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(match.team_b_id) as any;
+  const makeTbcTeam = (label?: string) => ({
+    id: '',
+    name: label && label.trim() ? label.trim() : 'TBC',
+    short_name: 'TBC',
+    color: '#64748B',
+    city: '',
+    isTbc: true,
+  });
+  const teamA =
+    (match.team_a_id
+      ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(match.team_a_id) as any)
+      : null) || makeTbcTeam(match.team_a_label);
+  const teamB =
+    (match.team_b_id
+      ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(match.team_b_id) as any)
+      : null) || makeTbcTeam(match.team_b_label);
   const tournament = match.tournament_id
     ? (db.prepare(`SELECT * FROM tournaments WHERE id = ?`).get(match.tournament_id) as any)
     : null;

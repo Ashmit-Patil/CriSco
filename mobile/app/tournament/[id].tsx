@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Switch,
@@ -19,6 +20,17 @@ import { useAuth } from '../../src/context/AuthContext';
 import { PlayerLink, TeamLink } from '../../src/components/ClickableText';
 
 type TourTab = 'Matches' | 'Point Table' | 'Stats' | 'Squads';
+type MatchStage = 'league' | 'group' | 'quarterfinal' | 'semifinal' | 'final';
+
+const GROUP_OPTIONS = ['Group A', 'Group B', 'Group C', 'Group D'];
+
+const STAGE_LABELS: Record<string, string> = {
+  league: 'LEAGUE',
+  group: 'GROUP',
+  quarterfinal: 'QUARTERFINAL',
+  semifinal: 'SEMIFINAL',
+  final: 'FINAL',
+};
 
 const STAT_CATEGORIES = {
   Batting: [
@@ -60,6 +72,40 @@ export default function TournamentCenterScreen() {
   const [ptsNr, setPtsNr] = useState('1');
   const [compulsoryChase, setCompulsoryChase] = useState(false);
 
+  // Host Schedule Match / Knockout Modal
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [schedStage, setSchedStage] = useState<MatchStage>('league');
+  const [schedGroup, setSchedGroup] = useState('Group A');
+  const [schedTeamAId, setSchedTeamAId] = useState('');
+  const [schedTeamBId, setSchedTeamBId] = useState('');
+  const [schedTeamALabel, setSchedTeamALabel] = useState('TBC');
+  const [schedTeamBLabel, setSchedTeamBLabel] = useState('TBC');
+  const [schedTitle, setSchedTitle] = useState('');
+  const [schedDate, setSchedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [schedTime, setSchedTime] = useState('04:00 PM');
+  const [schedVenue, setSchedVenue] = useState('');
+
+  // Host Edit Single Match / Assign TBC Teams Modal
+  const [editMatchOpen, setEditMatchOpen] = useState(false);
+  const [editingMatchId, setEditingMatchId] = useState('');
+  const [editMatchTeamAId, setEditMatchTeamAId] = useState('');
+  const [editMatchTeamBId, setEditMatchTeamBId] = useState('');
+  const [editMatchTeamALabel, setEditMatchTeamALabel] = useState('TBC');
+  const [editMatchTeamBLabel, setEditMatchTeamBLabel] = useState('TBC');
+  const [editMatchStage, setEditMatchStage] = useState<MatchStage>('league');
+  const [editMatchGroup, setEditMatchGroup] = useState('');
+  const [editMatchOvers, setEditMatchOvers] = useState('10');
+  const [editMatchFormat, setEditMatchFormat] = useState<'pro' | 'gully'>('pro');
+  const [editMatchType, setEditMatchType] = useState<'limited' | 'test'>('limited');
+  const [editMatchDate, setEditMatchDate] = useState('');
+  const [editMatchTime, setEditMatchTime] = useState('');
+  const [editMatchVenue, setEditMatchVenue] = useState('');
+  const [editMatchTitle, setEditMatchTitle] = useState('');
+
+  // Host Manage Groups Modal
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  const [groupDraft, setGroupDraft] = useState<Record<string, string>>({});
+
   const load = async () => {
     try {
       const res = await apiRequest(`/api/tournaments/${id}`);
@@ -70,6 +116,11 @@ export default function TournamentCenterScreen() {
       setPtsDraw(String(res.tournament.points_draw ?? 1));
       setPtsNr(String(res.tournament.points_nr));
       setCompulsoryChase(Boolean(res.tournament.compulsory_chase));
+      const gMap: Record<string, string> = {};
+      (res.teams || []).forEach((tm: any, idx: number) => {
+        gMap[tm.id] = tm.group_name || (idx % 2 === 0 ? 'Group A' : 'Group B');
+      });
+      setGroupDraft(gMap);
     } catch {
       // ignore
     }
@@ -122,6 +173,144 @@ export default function TournamentCenterScreen() {
     }
   };
 
+  const openScheduleModal = () => {
+    const defaultStage: MatchStage = t.schedule_mode === 'group_wise' ? 'group' : 'league';
+    setSchedStage(defaultStage);
+    setSchedGroup('Group A');
+    setSchedTeamAId('');
+    setSchedTeamBId('');
+    setSchedTeamALabel('TBC');
+    setSchedTeamBLabel('TBC');
+    setSchedTitle('');
+    setSchedDate(new Date().toISOString().slice(0, 10));
+    setSchedTime('04:00 PM');
+    setSchedVenue(t.venue || '');
+    setScheduleOpen(true);
+  };
+
+  const handleScheduleMatch = async () => {
+    if (schedTeamAId && schedTeamBId && schedTeamAId === schedTeamBId) {
+      Alert.alert('Invalid Matchup', 'Team A and Team B must be different.');
+      return;
+    }
+    try {
+      const updated = await apiRequest(`/api/tournaments/${id}/matches`, {
+        method: 'POST',
+        body: {
+          stage: schedStage,
+          groupName: schedStage === 'group' ? schedGroup : '',
+          teamAId: schedTeamAId,
+          teamBId: schedTeamBId,
+          teamALabel: schedTeamAId ? '' : schedTeamALabel.trim() || 'TBC',
+          teamBLabel: schedTeamBId ? '' : schedTeamBLabel.trim() || 'TBC',
+          title: schedTitle.trim() || undefined,
+          matchDate: schedDate.trim() || undefined,
+          matchTime: schedTime.trim() || undefined,
+          venue: schedVenue.trim() || undefined,
+        },
+      });
+      setData(updated);
+      setScheduleOpen(false);
+    } catch (err: any) {
+      Alert.alert('Schedule Failed', err.message || 'Could not schedule match');
+    }
+  };
+
+  const openEditMatchModal = (m: any) => {
+    setEditingMatchId(m.id);
+    setEditMatchTeamAId(m.teamA?.id || '');
+    setEditMatchTeamBId(m.teamB?.id || '');
+    setEditMatchTeamALabel(m.teamA?.isTbc ? m.teamA.name : 'TBC');
+    setEditMatchTeamBLabel(m.teamB?.isTbc ? m.teamB.name : 'TBC');
+    setEditMatchStage((m.stage as MatchStage) || 'league');
+    setEditMatchGroup(m.groupName || (t.schedule_mode === 'group_wise' ? 'Group A' : ''));
+    setEditMatchOvers(String(m.oversPerInnings || t.overs_per_innings));
+    setEditMatchFormat(m.format || t.format);
+    setEditMatchType(m.matchType || t.match_type || 'limited');
+    setEditMatchDate(m.matchDate || '');
+    setEditMatchTime(m.matchTime || '');
+    setEditMatchVenue(m.venue || '');
+    setEditMatchTitle(m.title || '');
+    setEditMatchOpen(true);
+  };
+
+  const handleSaveMatchEdit = async () => {
+    if (editMatchTeamAId && editMatchTeamBId && editMatchTeamAId === editMatchTeamBId) {
+      Alert.alert('Invalid Matchup', 'Team A and Team B must be different.');
+      return;
+    }
+    try {
+      await apiRequest(`/api/matches/${editingMatchId}`, {
+        method: 'PATCH',
+        body: {
+          teamAId: editMatchTeamAId,
+          teamBId: editMatchTeamBId,
+          teamALabel: editMatchTeamAId ? '' : editMatchTeamALabel.trim() || 'TBC',
+          teamBLabel: editMatchTeamBId ? '' : editMatchTeamBLabel.trim() || 'TBC',
+          stage: editMatchStage,
+          groupName: editMatchStage === 'group' ? editMatchGroup : '',
+          oversPerInnings: Number(editMatchOvers) || undefined,
+          format: editMatchFormat,
+          matchType: editMatchFormat === 'pro' ? editMatchType : 'limited',
+          matchDate: editMatchDate.trim(),
+          matchTime: editMatchTime.trim(),
+          venue: editMatchVenue.trim(),
+          title: editMatchTitle.trim() || undefined,
+        },
+      });
+      setEditMatchOpen(false);
+      load();
+    } catch (err: any) {
+      Alert.alert('Update Failed', err.message || 'Could not update match');
+    }
+  };
+
+  const handleDeleteMatch = (m: any) => {
+    const performDelete = async () => {
+      try {
+        const updated = await apiRequest(`/api/tournaments/${id}/matches/${m.id}`, {
+          method: 'DELETE',
+        });
+        setData(updated);
+      } catch (err: any) {
+        Alert.alert('Delete Failed', err.message || 'Could not delete match');
+      }
+    };
+
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm(`Remove "${m.title}" from schedule?`)) {
+        performDelete();
+      }
+      return;
+    }
+    Alert.alert('Remove Match', `Remove "${m.title}" from the schedule?`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Remove', style: 'destructive', onPress: performDelete },
+    ]);
+  };
+
+  const handleSaveGroups = async () => {
+    try {
+      const teamGroups = (data.teams || []).map((tm: any) => ({
+        teamId: tm.id,
+        groupName: groupDraft[tm.id] || 'Group A',
+      }));
+      const updated = await apiRequest(`/api/tournaments/${id}/teams`, {
+        method: 'PATCH',
+        body: { teamGroups },
+      });
+      setData(updated);
+      setGroupsOpen(false);
+    } catch (err: any) {
+      Alert.alert('Error', err.message || 'Could not update team groups');
+    }
+  };
+
+  const stageChoices: MatchStage[] =
+    t.schedule_mode === 'group_wise'
+      ? ['group', 'quarterfinal', 'semifinal', 'final']
+      : ['league', 'quarterfinal', 'semifinal', 'final'];
+
   return (
     <View style={{ flex: 1, backgroundColor: Colors.cbBg }}>
       <View style={styles.headerCard}>
@@ -149,20 +338,28 @@ export default function TournamentCenterScreen() {
         </View>
         <Text style={styles.sub}>
           {t.type.toUpperCase()} • {t.format.toUpperCase()}
-          {t.match_type === 'test' ? ' TEST' : ` (${t.overs_per_innings} Ov)`} • {t.venue}
+          {t.match_type === 'test' ? ' TEST' : ` (${t.overs_per_innings} Ov)`}
+          {t.type !== 'series'
+            ? t.schedule_mode === 'group_wise'
+              ? ' • GROUP-WISE'
+              : ' • ALL-PLAY-ALL'
+            : ''}{' '}
+          • {t.venue}
           {t.compulsory_chase ? ' • Compulsory Chase' : ''}
         </Text>
         {isHost && (
-          <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
             <TouchableOpacity style={styles.hostBtn} onPress={() => setEditOpen(true)}>
               <Text style={styles.hostBtnText}>Edit Points System</Text>
             </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.hostBtn}
-              onPress={() => router.push(`/create/match?tournamentId=${t.id}`)}
-            >
-              <Text style={styles.hostBtnText}>+ Add Match to Schedule</Text>
+            <TouchableOpacity style={styles.hostBtn} onPress={openScheduleModal}>
+              <Text style={styles.hostBtnText}>+ Schedule Match / Knockout</Text>
             </TouchableOpacity>
+            {t.schedule_mode === 'group_wise' && (
+              <TouchableOpacity style={styles.hostBtn} onPress={() => setGroupsOpen(true)}>
+                <Text style={styles.hostBtnText}>Manage Groups</Text>
+              </TouchableOpacity>
+            )}
           </View>
         )}
       </View>
@@ -216,81 +413,144 @@ export default function TournamentCenterScreen() {
         )}
 
         {/* 1. MATCHES TAB */}
+        {tab === 'Matches' && data.matches.length === 0 && (
+          <View style={styles.card}>
+            <Text style={styles.sectionTitle}>No Matches Scheduled Yet</Text>
+            <Text style={styles.metaText}>
+              {isHost
+                ? 'Use "+ Schedule Match / Knockout" above to schedule league/group matches and Quarterfinals, Semifinals, or Final (TBC).'
+                : 'The tournament host has not scheduled matches yet.'}
+            </Text>
+          </View>
+        )}
         {tab === 'Matches' &&
-          data.matches.map((m: any) => (
-            <TouchableOpacity
-              key={m.id}
-              style={styles.card}
-              onPress={() => router.push(`/match/${m.id}`)}
-            >
-              <View style={styles.rowBetween}>
-                <Text style={styles.metaText}>
-                  Match {m.matchNumber} • {m.matchDate} {m.matchTime}
-                </Text>
-                <Text
-                  style={[
-                    styles.statusTag,
-                    m.status === 'live' && { color: Colors.cbWicketRed },
-                    m.status === 'completed' && { color: Colors.cbGreenDark },
-                  ]}
-                >
-                  {m.status.toUpperCase()}
-                </Text>
+          data.matches.map((m: any) => {
+            const stageTxt =
+              m.stage === 'group' && m.groupName
+                ? m.groupName.toUpperCase()
+                : STAGE_LABELS[m.stage || 'league'] || 'LEAGUE';
+            const isKnockout = ['quarterfinal', 'semifinal', 'final'].includes(m.stage);
+            return (
+              <View key={m.id} style={styles.card}>
+                <TouchableOpacity onPress={() => router.push(`/match/${m.id}`)} activeOpacity={0.85}>
+                  <View style={styles.rowBetween}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                      <View style={[styles.stagePill, isKnockout && styles.stagePillKo]}>
+                        <Text style={[styles.stagePillText, isKnockout && styles.stagePillTextKo]}>
+                          {stageTxt}
+                        </Text>
+                      </View>
+                      <Text style={styles.metaText}>
+                        Match {m.matchNumber} • {m.matchDate} {m.matchTime}
+                      </Text>
+                    </View>
+                    <Text
+                      style={[
+                        styles.statusTag,
+                        m.status === 'live' && { color: Colors.cbWicketRed },
+                        m.status === 'completed' && { color: Colors.cbGreenDark },
+                      ]}
+                    >
+                      {m.status.toUpperCase()}
+                    </Text>
+                  </View>
+                  <Text style={styles.matchTitle}>{m.title}</Text>
+                  <View style={styles.rowBetween}>
+                    <Text style={[styles.scoreLine, m.teamA?.isTbc && styles.tbcName]}>
+                      {m.teamA.name}
+                    </Text>
+                    <Text style={styles.scoreBold}>
+                      {m.teamA.score
+                        ? `${m.teamA.score.totalRuns}/${m.teamA.score.wickets} (${m.teamA.score.overs})`
+                        : '—'}
+                    </Text>
+                  </View>
+                  <View style={[styles.rowBetween, { marginTop: 4 }]}>
+                    <Text style={[styles.scoreLine, m.teamB?.isTbc && styles.tbcName]}>
+                      {m.teamB.name}
+                    </Text>
+                    <Text style={styles.scoreBold}>
+                      {m.teamB.score
+                        ? `${m.teamB.score.totalRuns}/${m.teamB.score.wickets} (${m.teamB.score.overs})`
+                        : '—'}
+                    </Text>
+                  </View>
+                  <Text style={styles.resultLine}>
+                    {m.resultText ||
+                      `Venue: ${m.venue} • ${m.format?.toUpperCase()} ${
+                        m.matchType === 'test' ? 'Test' : `${m.oversPerInnings} Ov`
+                      }`}
+                  </Text>
+                </TouchableOpacity>
+                {isHost && (
+                  <View style={styles.matchAdminRow}>
+                    <TouchableOpacity style={styles.smallEditBtn} onPress={() => openEditMatchModal(m)}>
+                      <Ionicons name="create-outline" size={13} color={Colors.cbGreenDark} />
+                      <Text style={styles.smallEditText}>
+                        {m.teamA?.isTbc || m.teamB?.isTbc ? 'Assign Teams / Edit' : 'Edit Match'}
+                      </Text>
+                    </TouchableOpacity>
+                    {m.status === 'upcoming' && (
+                      <TouchableOpacity style={styles.smallDelBtn} onPress={() => handleDeleteMatch(m)}>
+                        <Ionicons name="trash-outline" size={13} color={Colors.cbWicketRed} />
+                        <Text style={styles.smallDelText}>Delete</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                )}
               </View>
-              <Text style={styles.matchTitle}>{m.title}</Text>
-              <View style={styles.rowBetween}>
-                <Text style={styles.scoreLine}>{m.teamA.name}</Text>
-                <Text style={styles.scoreBold}>
-                  {m.teamA.score
-                    ? `${m.teamA.score.totalRuns}/${m.teamA.score.wickets} (${m.teamA.score.overs})`
-                    : '—'}
-                </Text>
-              </View>
-              <View style={[styles.rowBetween, { marginTop: 4 }]}>
-                <Text style={styles.scoreLine}>{m.teamB.name}</Text>
-                <Text style={styles.scoreBold}>
-                  {m.teamB.score
-                    ? `${m.teamB.score.totalRuns}/${m.teamB.score.wickets} (${m.teamB.score.overs})`
-                    : '—'}
-                </Text>
-              </View>
-              <Text style={styles.resultLine}>
-                {m.resultText || `Venue: ${m.venue} • Scorer: ${m.scorerName}`}
-              </Text>
-            </TouchableOpacity>
-          ))}
+            );
+          })}
 
         {/* 2. POINT TABLE TAB */}
         {tab === 'Point Table' && (
-          <View style={styles.card}>
-            <Text style={styles.sectionTitle}>
-              Points: W {t.points_win} | L {t.points_loss ?? 0} | T {t.points_tie} | D {t.points_draw ?? 1} | NR {t.points_nr}
-            </Text>
-            <View style={styles.tableHeader}>
-              <Text style={[styles.th, { flex: 2.0, textAlign: 'left' }]}>Team</Text>
-              <Text style={styles.th}>M</Text>
-              <Text style={styles.th}>W</Text>
-              <Text style={styles.th}>L</Text>
-              <Text style={styles.th}>T</Text>
-              <Text style={styles.th}>D</Text>
-              <Text style={styles.th}>Pts</Text>
-              <Text style={[styles.th, { flex: 1.15 }]}>NRR</Text>
+          <View style={{ gap: 12 }}>
+            <View style={styles.card}>
+              <Text style={styles.sectionTitle}>
+                Points: W {t.points_win} | L {t.points_loss ?? 0} | T {t.points_tie} | D {t.points_draw ?? 1} | NR {t.points_nr}
+              </Text>
+              <Text style={styles.metaText}>
+                {t.schedule_mode === 'group_wise'
+                  ? 'Group-wise standings (League / Group stage matches only; Knockouts excluded)'
+                  : 'League standings (Knockout matches excluded)'}
+              </Text>
             </View>
-            {data.pointsTable.map((r: any, idx: number) => (
-              <View key={r.teamId} style={styles.tableRow}>
-                <View style={{ flex: 2.0, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <Text style={{ fontSize: 12, color: Colors.cbTextMuted, width: 16 }}>{idx + 1}</Text>
-                  <TeamLink teamId={r.teamId} label={r.shortName} />
+
+            {(t.schedule_mode === 'group_wise' && data.groupedPointsTables?.length > 0
+              ? data.groupedPointsTables
+              : [{ groupName: 'Standings', rows: data.pointsTable || [] }]
+            ).map((grp: any) => (
+              <View key={grp.groupName} style={styles.card}>
+                {t.schedule_mode === 'group_wise' && (
+                  <Text style={[styles.sectionTitle, { color: Colors.cbGreenDark }]}>{grp.groupName}</Text>
+                )}
+                <View style={styles.tableHeader}>
+                  <Text style={[styles.th, { flex: 2.0, textAlign: 'left' }]}>Team</Text>
+                  <Text style={styles.th}>M</Text>
+                  <Text style={styles.th}>W</Text>
+                  <Text style={styles.th}>L</Text>
+                  <Text style={styles.th}>T</Text>
+                  <Text style={styles.th}>D</Text>
+                  <Text style={styles.th}>Pts</Text>
+                  <Text style={[styles.th, { flex: 1.15 }]}>NRR</Text>
                 </View>
-                <Text style={styles.td}>{r.played}</Text>
-                <Text style={styles.td}>{r.won}</Text>
-                <Text style={styles.td}>{r.lost}</Text>
-                <Text style={styles.td}>{r.tied || 0}</Text>
-                <Text style={styles.td}>{r.drawn || 0}</Text>
-                <Text style={[styles.td, { fontWeight: '800', color: Colors.cbGreenDark }]}>{r.points}</Text>
-                <Text style={[styles.td, { flex: 1.15 }]}>
-                  {r.nrr >= 0 ? `+${r.nrr.toFixed(3)}` : r.nrr.toFixed(3)}
-                </Text>
+                {(grp.rows || []).map((r: any, idx: number) => (
+                  <View key={r.teamId} style={styles.tableRow}>
+                    <View style={{ flex: 2.0, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text style={{ fontSize: 12, color: Colors.cbTextMuted, width: 16 }}>{idx + 1}</Text>
+                      <TeamLink teamId={r.teamId} label={r.shortName} />
+                    </View>
+                    <Text style={styles.td}>{r.played}</Text>
+                    <Text style={styles.td}>{r.won}</Text>
+                    <Text style={styles.td}>{r.lost}</Text>
+                    <Text style={styles.td}>{r.tied || 0}</Text>
+                    <Text style={styles.td}>{r.drawn || 0}</Text>
+                    <Text style={[styles.td, { fontWeight: '800', color: Colors.cbGreenDark }]}>{r.points}</Text>
+                    <Text style={[styles.td, { flex: 1.15 }]}>
+                      {r.nrr >= 0 ? `+${r.nrr.toFixed(3)}` : r.nrr.toFixed(3)}
+                    </Text>
+                  </View>
+                ))}
               </View>
             ))}
           </View>
@@ -368,7 +628,14 @@ export default function TournamentCenterScreen() {
         {tab === 'Squads' &&
           data.squads.map((sq: any) => (
             <View key={sq.team.id} style={styles.card}>
-              <TeamLink teamId={sq.team.id} label={`${sq.team.name} (${sq.team.short_name})`} style={{ fontSize: 15, marginBottom: 8 }} />
+              <View style={[styles.rowBetween, { marginBottom: 8 }]}>
+                <TeamLink teamId={sq.team.id} label={`${sq.team.name} (${sq.team.short_name})`} style={{ fontSize: 15 }} />
+                {t.schedule_mode === 'group_wise' && !!sq.team.group_name && (
+                  <View style={styles.stagePill}>
+                    <Text style={styles.stagePillText}>{sq.team.group_name}</Text>
+                  </View>
+                )}
+              </View>
               {sq.members.map((mem: any) => (
                 <View key={mem.id} style={styles.squadMemberRow}>
                   <PlayerLink
@@ -426,6 +693,367 @@ export default function TournamentCenterScreen() {
               </TouchableOpacity>
             </View>
           </View>
+        </View>
+      </Modal>
+
+      {/* Host Schedule Match / Knockout Modal (No Repeated Format/Overs Questions) */}
+      <Modal visible={scheduleOpen} transparent animationType="slide">
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}>
+            <View style={styles.modalCard}>
+              <Text style={styles.sectionTitle}>Schedule Tournament Match</Text>
+              <View style={styles.inheritedBanner}>
+                <Text style={styles.inheritedText}>
+                  Tournament Rules Applied: {t.format.toUpperCase()} •{' '}
+                  {t.match_type === 'test' ? 'Test (2 Inn/Side)' : `${t.overs_per_innings} Overs`}
+                </Text>
+              </View>
+
+              <Text style={styles.metaText}>Stage</Text>
+              <View style={styles.chipWrap}>
+                {stageChoices.map((st) => (
+                  <TouchableOpacity
+                    key={st}
+                    style={[styles.pickChip, schedStage === st && styles.pickChipActive]}
+                    onPress={() => setSchedStage(st)}
+                  >
+                    <Text style={[styles.pickChipText, schedStage === st && styles.pickChipTextActive]}>
+                      {st === 'group'
+                        ? 'Group Match'
+                        : st === 'league'
+                        ? 'League Match'
+                        : STAGE_LABELS[st]}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {t.schedule_mode === 'group_wise' && schedStage === 'group' && (
+                <>
+                  <Text style={styles.metaText}>Group</Text>
+                  <View style={styles.chipWrap}>
+                    {GROUP_OPTIONS.map((grp) => (
+                      <TouchableOpacity
+                        key={grp}
+                        style={[styles.pickChip, schedGroup === grp && styles.pickChipActive]}
+                        onPress={() => setSchedGroup(grp)}
+                      >
+                        <Text style={[styles.pickChipText, schedGroup === grp && styles.pickChipTextActive]}>
+                          {grp}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </>
+              )}
+
+              <Text style={styles.metaText}>Team A</Text>
+              <View style={styles.chipWrap}>
+                <TouchableOpacity
+                  style={[styles.pickChip, schedTeamAId === '' && styles.pickChipActive]}
+                  onPress={() => setSchedTeamAId('')}
+                >
+                  <Text style={[styles.pickChipText, schedTeamAId === '' && styles.pickChipTextActive]}>TBC</Text>
+                </TouchableOpacity>
+                {(data.teams || []).map((tm: any) => (
+                  <TouchableOpacity
+                    key={tm.id}
+                    style={[styles.pickChip, schedTeamAId === tm.id && styles.pickChipActive]}
+                    onPress={() => setSchedTeamAId(tm.id)}
+                  >
+                    <Text style={[styles.pickChipText, schedTeamAId === tm.id && styles.pickChipTextActive]}>
+                      {tm.short_name || tm.name}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {schedTeamAId === '' && (
+                <TextInput
+                  style={styles.input}
+                  placeholder="Placeholder label (e.g. TBC or Winner QF1)"
+                  value={schedTeamALabel}
+                  onChangeText={setSchedTeamALabel}
+                />
+              )}
+
+              <Text style={styles.metaText}>Team B</Text>
+              <View style={styles.chipWrap}>
+                <TouchableOpacity
+                  style={[styles.pickChip, schedTeamBId === '' && styles.pickChipActive]}
+                  onPress={() => setSchedTeamBId('')}
+                >
+                  <Text style={[styles.pickChipText, schedTeamBId === '' && styles.pickChipTextActive]}>TBC</Text>
+                </TouchableOpacity>
+                {(data.teams || []).map((tm: any) => (
+                  <TouchableOpacity
+                    key={tm.id}
+                    style={[styles.pickChip, schedTeamBId === tm.id && styles.pickChipActive]}
+                    onPress={() => setSchedTeamBId(tm.id)}
+                  >
+                    <Text style={[styles.pickChipText, schedTeamBId === tm.id && styles.pickChipTextActive]}>
+                      {tm.short_name || tm.name}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {schedTeamBId === '' && (
+                <TextInput
+                  style={styles.input}
+                  placeholder="Placeholder label (e.g. TBC or Winner QF2)"
+                  value={schedTeamBLabel}
+                  onChangeText={setSchedTeamBLabel}
+                />
+              )}
+
+              <Text style={styles.metaText}>Match Title (Optional)</Text>
+              <TextInput
+                style={styles.input}
+                placeholder="Auto-generated if left blank"
+                value={schedTitle}
+                onChangeText={setSchedTitle}
+              />
+
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.metaText}>Date</Text>
+                  <TextInput style={styles.input} value={schedDate} onChangeText={setSchedDate} placeholder="YYYY-MM-DD" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.metaText}>Time</Text>
+                  <TextInput style={styles.input} value={schedTime} onChangeText={setSchedTime} placeholder="04:00 PM" />
+                </View>
+              </View>
+
+              <Text style={styles.metaText}>Venue</Text>
+              <TextInput style={styles.input} value={schedVenue} onChangeText={setSchedVenue} placeholder={t.venue} />
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+                <TouchableOpacity style={styles.cancelBtn} onPress={() => setScheduleOpen(false)}>
+                  <Text style={{ fontWeight: '700' }}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.saveBtn} onPress={handleScheduleMatch}>
+                  <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Add to Schedule</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* Host Edit Single Match / Assign TBC Teams Modal */}
+      <Modal visible={editMatchOpen} transparent animationType="slide">
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}>
+            <View style={styles.modalCard}>
+              <Text style={styles.sectionTitle}>Edit Match / Assign Teams</Text>
+
+              <Text style={styles.metaText}>Stage</Text>
+              <View style={styles.chipWrap}>
+                {stageChoices.map((st) => (
+                  <TouchableOpacity
+                    key={st}
+                    style={[styles.pickChip, editMatchStage === st && styles.pickChipActive]}
+                    onPress={() => setEditMatchStage(st)}
+                  >
+                    <Text style={[styles.pickChipText, editMatchStage === st && styles.pickChipTextActive]}>
+                      {st === 'group' ? 'Group' : st === 'league' ? 'League' : STAGE_LABELS[st]}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {t.schedule_mode === 'group_wise' && editMatchStage === 'group' && (
+                <>
+                  <Text style={styles.metaText}>Group</Text>
+                  <View style={styles.chipWrap}>
+                    {GROUP_OPTIONS.map((grp) => (
+                      <TouchableOpacity
+                        key={grp}
+                        style={[styles.pickChip, editMatchGroup === grp && styles.pickChipActive]}
+                        onPress={() => setEditMatchGroup(grp)}
+                      >
+                        <Text style={[styles.pickChipText, editMatchGroup === grp && styles.pickChipTextActive]}>
+                          {grp}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </>
+              )}
+
+              <Text style={styles.metaText}>Team A</Text>
+              <View style={styles.chipWrap}>
+                <TouchableOpacity
+                  style={[styles.pickChip, editMatchTeamAId === '' && styles.pickChipActive]}
+                  onPress={() => setEditMatchTeamAId('')}
+                >
+                  <Text style={[styles.pickChipText, editMatchTeamAId === '' && styles.pickChipTextActive]}>TBC</Text>
+                </TouchableOpacity>
+                {(data.teams || []).map((tm: any) => (
+                  <TouchableOpacity
+                    key={tm.id}
+                    style={[styles.pickChip, editMatchTeamAId === tm.id && styles.pickChipActive]}
+                    onPress={() => setEditMatchTeamAId(tm.id)}
+                  >
+                    <Text style={[styles.pickChipText, editMatchTeamAId === tm.id && styles.pickChipTextActive]}>
+                      {tm.short_name || tm.name}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {editMatchTeamAId === '' && (
+                <TextInput
+                  style={styles.input}
+                  value={editMatchTeamALabel}
+                  onChangeText={setEditMatchTeamALabel}
+                  placeholder="TBC"
+                />
+              )}
+
+              <Text style={styles.metaText}>Team B</Text>
+              <View style={styles.chipWrap}>
+                <TouchableOpacity
+                  style={[styles.pickChip, editMatchTeamBId === '' && styles.pickChipActive]}
+                  onPress={() => setEditMatchTeamBId('')}
+                >
+                  <Text style={[styles.pickChipText, editMatchTeamBId === '' && styles.pickChipTextActive]}>TBC</Text>
+                </TouchableOpacity>
+                {(data.teams || []).map((tm: any) => (
+                  <TouchableOpacity
+                    key={tm.id}
+                    style={[styles.pickChip, editMatchTeamBId === tm.id && styles.pickChipActive]}
+                    onPress={() => setEditMatchTeamBId(tm.id)}
+                  >
+                    <Text style={[styles.pickChipText, editMatchTeamBId === tm.id && styles.pickChipTextActive]}>
+                      {tm.short_name || tm.name}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {editMatchTeamBId === '' && (
+                <TextInput
+                  style={styles.input}
+                  value={editMatchTeamBLabel}
+                  onChangeText={setEditMatchTeamBLabel}
+                  placeholder="TBC"
+                />
+              )}
+
+              <Text style={styles.metaText}>Title</Text>
+              <TextInput style={styles.input} value={editMatchTitle} onChangeText={setEditMatchTitle} />
+
+              <Text style={styles.metaText}>Format Override</Text>
+              <View style={styles.chipWrap}>
+                {(['pro', 'gully'] as const).map((f) => (
+                  <TouchableOpacity
+                    key={f}
+                    style={[styles.pickChip, editMatchFormat === f && styles.pickChipActive]}
+                    onPress={() => {
+                      setEditMatchFormat(f);
+                      if (f === 'gully') setEditMatchType('limited');
+                    }}
+                  >
+                    <Text style={[styles.pickChipText, editMatchFormat === f && styles.pickChipTextActive]}>
+                      {f.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+                {editMatchFormat === 'pro' && (
+                  <>
+                    <TouchableOpacity
+                      style={[styles.pickChip, editMatchType === 'limited' && styles.pickChipActive]}
+                      onPress={() => setEditMatchType('limited')}
+                    >
+                      <Text style={[styles.pickChipText, editMatchType === 'limited' && styles.pickChipTextActive]}>
+                        Limited
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.pickChip, editMatchType === 'test' && styles.pickChipActive]}
+                      onPress={() => setEditMatchType('test')}
+                    >
+                      <Text style={[styles.pickChipText, editMatchType === 'test' && styles.pickChipTextActive]}>
+                        Test
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {editMatchType !== 'test' && (
+                  <View style={{ flex: 0.7 }}>
+                    <Text style={styles.metaText}>Overs</Text>
+                    <TextInput
+                      style={styles.input}
+                      keyboardType="numeric"
+                      value={editMatchOvers}
+                      onChangeText={setEditMatchOvers}
+                    />
+                  </View>
+                )}
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.metaText}>Date</Text>
+                  <TextInput style={styles.input} value={editMatchDate} onChangeText={setEditMatchDate} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.metaText}>Time</Text>
+                  <TextInput style={styles.input} value={editMatchTime} onChangeText={setEditMatchTime} />
+                </View>
+              </View>
+
+              <Text style={styles.metaText}>Venue</Text>
+              <TextInput style={styles.input} value={editMatchVenue} onChangeText={setEditMatchVenue} />
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+                <TouchableOpacity style={styles.cancelBtn} onPress={() => setEditMatchOpen(false)}>
+                  <Text style={{ fontWeight: '700' }}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.saveBtn} onPress={handleSaveMatchEdit}>
+                  <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Save Match</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </ScrollView>
+        </View>
+      </Modal>
+
+      {/* Host Manage Groups Modal */}
+      <Modal visible={groupsOpen} transparent animationType="fade">
+        <View style={styles.modalOverlay}>
+          <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}>
+            <View style={styles.modalCard}>
+              <Text style={styles.sectionTitle}>Assign Teams to Groups</Text>
+              {(data.teams || []).map((tm: any) => (
+                <View key={tm.id} style={[styles.rowBetween, { paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: '#F3F4F6' }]}>
+                  <Text style={{ fontSize: 13, fontWeight: '700', color: Colors.cbText, flex: 1 }} numberOfLines={1}>
+                    {tm.name}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 4 }}>
+                    {GROUP_OPTIONS.map((grp) => (
+                      <TouchableOpacity
+                        key={grp}
+                        style={[styles.pickChip, groupDraft[tm.id] === grp && styles.pickChipActive]}
+                        onPress={() => setGroupDraft((prev) => ({ ...prev, [tm.id]: grp }))}
+                      >
+                        <Text style={[styles.pickChipText, groupDraft[tm.id] === grp && styles.pickChipTextActive]}>
+                          {grp.replace('Group ', 'G-')}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
+              ))}
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+                <TouchableOpacity style={styles.cancelBtn} onPress={() => setGroupsOpen(false)}>
+                  <Text style={{ fontWeight: '700' }}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.saveBtn} onPress={handleSaveGroups}>
+                  <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Save Groups</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </ScrollView>
         </View>
       </Modal>
     </View>
@@ -486,4 +1114,62 @@ const styles = StyleSheet.create({
   input: { borderWidth: 1, borderColor: Colors.cbBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   cancelBtn: { flex: 1, backgroundColor: '#E5E7EB', paddingVertical: 10, borderRadius: 8, alignItems: 'center' },
   saveBtn: { flex: 1, backgroundColor: Colors.cbGreen, paddingVertical: 10, borderRadius: 8, alignItems: 'center' },
+  stagePill: {
+    backgroundColor: Colors.cbGreenLight,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  stagePillKo: { backgroundColor: '#FEF3C7' },
+  stagePillText: { fontSize: 10, fontWeight: '800', color: Colors.cbGreenDark },
+  stagePillTextKo: { color: '#92400E' },
+  tbcName: { color: '#64748B', fontStyle: 'italic' },
+  matchAdminRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#F3F4F6',
+  },
+  smallEditBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: Colors.cbGreenLight,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  smallEditText: { fontSize: 11.5, fontWeight: '800', color: Colors.cbGreenDark },
+  smallDelBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#FEE2E2',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  smallDelText: { fontSize: 11.5, fontWeight: '800', color: Colors.cbWicketRed },
+  inheritedBanner: {
+    backgroundColor: Colors.cbGreenLight,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    marginBottom: 4,
+  },
+  inheritedText: { fontSize: 12, fontWeight: '700', color: Colors.cbGreenDark },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 4 },
+  pickChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    backgroundColor: Colors.cbSurface,
+  },
+  pickChipActive: { backgroundColor: Colors.cbHero, borderColor: Colors.cbHero },
+  pickChipText: { fontSize: 11.5, fontWeight: '700', color: Colors.cbTextMuted },
+  pickChipTextActive: { color: '#FFFFFF' },
 });

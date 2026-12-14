@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Alert, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { cardElevation, cleanInputStyle, Colors } from '../../src/theme/colors';
@@ -6,10 +6,12 @@ import { apiRequest } from '../../src/services/api';
 import { TeamSearchAndCreate } from '../../src/components/TeamPickerModal';
 
 const OVERS_PRESETS = ['6', '8', '10', '15', '20', '50'];
+const GROUP_OPTIONS = ['Group A', 'Group B', 'Group C', 'Group D'];
 
 export default function CreateTournamentScreen() {
   const router = useRouter();
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([]);
+  const [teamsLookup, setTeamsLookup] = useState<Record<string, { id: string; name: string; short_name: string }>>({});
   const [name, setName] = useState('');
   const [format, setFormat] = useState<'pro' | 'gully'>('pro');
   const [matchType, setMatchType] = useState<'limited' | 'test'>('limited');
@@ -22,9 +24,23 @@ export default function CreateTournamentScreen() {
   const [pointsDraw, setPointsDraw] = useState('1');
   const [pointsNr, setPointsNr] = useState('1');
   const [compulsoryChase, setCompulsoryChase] = useState(false);
-  const [autoSchedule, setAutoSchedule] = useState(true);
+  const [scheduleMode, setScheduleMode] = useState<'round_robin' | 'group_wise'>('round_robin');
+  const [teamGroups, setTeamGroups] = useState<Record<string, string>>({});
+  const [autoSchedule, setAutoSchedule] = useState(false);
 
   const isSeries = selectedTeamIds.length === 2;
+
+  useEffect(() => {
+    apiRequest<{ teams: any[] }>('/api/teams')
+      .then((res) => {
+        const map: Record<string, { id: string; name: string; short_name: string }> = {};
+        (res.teams || []).forEach((t) => {
+          map[t.id] = t;
+        });
+        setTeamsLookup(map);
+      })
+      .catch(() => {});
+  }, [selectedTeamIds.length]);
 
   const handleCreate = async () => {
     if (!name.trim()) {
@@ -35,6 +51,15 @@ export default function CreateTournamentScreen() {
       Alert.alert('Teams Required', 'Select or create at least 2 teams.');
       return;
     }
+    const resolvedScheduleMode = isSeries ? 'round_robin' : scheduleMode;
+    const resolvedTeamGroups =
+      resolvedScheduleMode === 'group_wise'
+        ? selectedTeamIds.map((teamId, idx) => ({
+            teamId,
+            groupName: teamGroups[teamId] || (idx % 2 === 0 ? 'Group A' : 'Group B'),
+          }))
+        : undefined;
+
     try {
       const res = await apiRequest('/api/tournaments', {
         method: 'POST',
@@ -52,7 +77,9 @@ export default function CreateTournamentScreen() {
           pointsDraw: Number(pointsDraw) || 0,
           pointsNr: Number(pointsNr) || 0,
           compulsoryChase: matchType === 'limited' ? compulsoryChase : false,
+          scheduleMode: resolvedScheduleMode,
           teamIds: selectedTeamIds,
+          teamGroups: resolvedTeamGroups,
           autoSchedule,
         },
       });
@@ -194,12 +221,66 @@ export default function CreateTournamentScreen() {
             </View>
           )}
 
+          {!isSeries && (
+            <>
+              <Text style={styles.label}>Tournament Format / Structure</Text>
+              <View style={styles.row}>
+                <TouchableOpacity
+                  style={[styles.modeBtn, scheduleMode === 'round_robin' && styles.modeBtnActive]}
+                  onPress={() => setScheduleMode('round_robin')}
+                >
+                  <Text style={[styles.modeText, scheduleMode === 'round_robin' && styles.modeTextActive]}>
+                    All-Play-All
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.modeBtn, scheduleMode === 'group_wise' && styles.modeBtnActive]}
+                  onPress={() => setScheduleMode('group_wise')}
+                >
+                  <Text style={[styles.modeText, scheduleMode === 'group_wise' && styles.modeTextActive]}>
+                    Group-Wise
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </>
+          )}
+
           <TeamSearchAndCreate
             label={`Participating Teams (${selectedTeamIds.length} selected)`}
             multiSelect
             selectedIds={selectedTeamIds}
             onSelectIds={setSelectedTeamIds}
           />
+
+          {!isSeries && scheduleMode === 'group_wise' && selectedTeamIds.length >= 2 && (
+            <View style={styles.groupAssignBox}>
+              <Text style={styles.groupAssignTitle}>Assign Teams to Groups</Text>
+              {selectedTeamIds.map((tid, idx) => {
+                const tInfo = teamsLookup[tid];
+                const currentGrp = teamGroups[tid] || (idx % 2 === 0 ? 'Group A' : 'Group B');
+                return (
+                  <View key={tid} style={styles.groupTeamRow}>
+                    <Text style={styles.groupTeamName} numberOfLines={1}>
+                      {tInfo?.name || `Team ${idx + 1}`}
+                    </Text>
+                    <View style={styles.groupChipRow}>
+                      {GROUP_OPTIONS.map((grp) => (
+                        <TouchableOpacity
+                          key={grp}
+                          style={[styles.grpChip, currentGrp === grp && styles.grpChipActive]}
+                          onPress={() => setTeamGroups((prev) => ({ ...prev, [tid]: grp }))}
+                        >
+                          <Text style={[styles.grpChipText, currentGrp === grp && styles.grpChipTextActive]}>
+                            {grp.replace('Group ', 'G-')}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          )}
 
           {isSeries && (
             <>
@@ -214,7 +295,12 @@ export default function CreateTournamentScreen() {
           )}
 
           <View style={styles.switchRow}>
-            <Text style={styles.switchLabel}>Auto-generate Match Schedule</Text>
+            <View style={{ flex: 1, marginRight: 10 }}>
+              <Text style={styles.switchLabel}>Auto-generate Match Schedule</Text>
+              <Text style={{ fontSize: 11.5, color: Colors.cbTextMuted }}>
+                Off by default so host can schedule group/league & knockout matches manually
+              </Text>
+            </View>
             <Switch value={autoSchedule} onValueChange={setAutoSchedule} trackColor={{ true: Colors.cbGreen }} />
           </View>
 
@@ -291,4 +377,34 @@ const styles = StyleSheet.create({
   switchLabel: { fontSize: 13.5, fontWeight: '700', color: Colors.cbText },
   createBtn: { backgroundColor: Colors.cbHero, paddingVertical: 15, borderRadius: 14, alignItems: 'center', marginTop: 20 },
   createBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  groupAssignBox: {
+    marginTop: 12,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: Colors.cbSurface,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    gap: 8,
+  },
+  groupAssignTitle: { fontSize: 12.5, fontWeight: '800', color: Colors.cbText },
+  groupTeamRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 4,
+  },
+  groupTeamName: { flex: 1, fontSize: 12.5, fontWeight: '700', color: Colors.cbText },
+  groupChipRow: { flexDirection: 'row', gap: 5 },
+  grpChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    backgroundColor: '#FFFFFF',
+  },
+  grpChipActive: { backgroundColor: Colors.cbHero, borderColor: Colors.cbHero },
+  grpChipText: { fontSize: 11, fontWeight: '700', color: Colors.cbTextMuted },
+  grpChipTextActive: { color: '#FFFFFF' },
 });

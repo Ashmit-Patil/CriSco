@@ -99,9 +99,41 @@ const createTournamentSchema = z.object({
   pointsDraw: z.number().int().min(0).max(20).default(1),
   pointsNr: z.number().int().min(0).max(20).default(1),
   compulsoryChase: z.boolean().default(false),
+  scheduleMode: z.enum(['round_robin', 'group_wise']).default('round_robin'),
   teamIds: z.array(z.string()).min(2),
-  autoSchedule: z.boolean().default(true),
+  teamGroups: z
+    .array(z.object({ teamId: z.string(), groupName: z.string().min(1).max(30) }))
+    .optional(),
+  autoSchedule: z.boolean().default(false),
 });
+
+function copyTeamToMatchSquadForTour(mId: string, tId: string) {
+  if (!tId) return;
+  const members = db.prepare(`SELECT * FROM team_members WHERE team_id = ?`).all(tId) as any[];
+  const ins = db.prepare(`
+    INSERT OR IGNORE INTO match_squads (id, match_id, team_id, player_key, display_name, is_registered, is_accepted, squad_role, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, entered_as_impact, batting_order)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `);
+  members.forEach((m, idx) => {
+    ins.run(
+      `sq_${crypto.randomUUID().slice(0, 10)}`,
+      mId,
+      tId,
+      m.user_id ? `user:${m.user_id}` : `member:${m.id}`,
+      m.display_name,
+      m.user_id ? 1 : 0,
+      m.status === 'active' ? 1 : 0,
+      idx < 11 ? 'playing_xi' : 'sub',
+      m.is_captain,
+      m.is_wk,
+      m.batting_hand,
+      m.bowling_arm,
+      m.bowling_style,
+      m.playing_role,
+      idx + 1
+    );
+  });
+}
 
 tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
   const parsed = createTournamentSchema.safeParse(req.body);
@@ -116,8 +148,8 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
   const now = new Date().toISOString();
 
   db.prepare(
-    `INSERT INTO tournaments (id, host_id, name, type, format, match_type, overs_per_innings, start_date, end_date, venue, points_win, points_loss, points_tie, points_draw, points_nr, compulsory_chase, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ongoing', ?)`
+    `INSERT INTO tournaments (id, host_id, name, type, format, match_type, overs_per_innings, start_date, end_date, venue, points_win, points_loss, points_tie, points_draw, points_nr, compulsory_chase, schedule_mode, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ongoing', ?)`
   ).run(
     id,
     req.user!.userId,
@@ -135,15 +167,21 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
     d.pointsDraw,
     d.pointsNr,
     d.compulsoryChase ? 1 : 0,
+    d.scheduleMode,
     now
   );
 
-  for (const tid of d.teamIds) {
-    db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
-      id,
-      tid
-    );
-  }
+  const groupMap = new Map<string, string>();
+  (d.teamGroups || []).forEach((tg) => groupMap.set(tg.teamId, tg.groupName.trim()));
+
+  d.teamIds.forEach((tid, idx) => {
+    const defaultGrp =
+      d.scheduleMode === 'group_wise' ? (idx % 2 === 0 ? 'Group A' : 'Group B') : 'Group A';
+    const grp = groupMap.get(tid) || defaultGrp;
+    db.prepare(
+      `INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id, group_name) VALUES (?, ?, ?)`
+    ).run(id, tid, grp);
+  });
 
   // Host automatically follows their own tournament
   db.prepare(
@@ -152,85 +190,226 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
 
   if (d.autoSchedule) {
     let matchNum = 1;
-    const copySquad = (mId: string, tId: string) => {
-      const members = db.prepare(`SELECT * FROM team_members WHERE team_id = ?`).all(tId) as any[];
-      const ins = db.prepare(`
-        INSERT OR IGNORE INTO match_squads (id, match_id, team_id, player_key, display_name, is_registered, is_accepted, squad_role, is_captain, is_wk, batting_hand, bowling_arm, bowling_style, playing_role, entered_as_impact, batting_order)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-      `);
-      members.forEach((m, idx) => {
-        ins.run(
-          `sq_${crypto.randomUUID().slice(0, 10)}`,
-          mId,
-          tId,
-          m.user_id ? `user:${m.user_id}` : `member:${m.id}`,
-          m.display_name,
-          m.user_id ? 1 : 0,
-          m.status === 'active' ? 1 : 0,
-          idx < 11 ? 'playing_xi' : 'sub',
-          m.is_captain,
-          m.is_wk,
-          m.batting_hand,
-          m.bowling_arm,
-          m.bowling_style,
-          m.playing_role,
-          idx + 1
-        );
-      });
-    };
-
-    const pairs: [string, string][] = [];
+    const fixtures: { a: string; b: string; stage: string; groupName: string }[] = [];
     if (d.teamIds.length === 2) {
       const count = d.matchesCount || 3;
       for (let k = 0; k < count; k++) {
-        pairs.push([d.teamIds[0], d.teamIds[1]]);
+        fixtures.push({ a: d.teamIds[0], b: d.teamIds[1], stage: 'league', groupName: '' });
+      }
+    } else if (d.scheduleMode === 'group_wise') {
+      const byGroup = new Map<string, string[]>();
+      d.teamIds.forEach((tid, idx) => {
+        const g = groupMap.get(tid) || (idx % 2 === 0 ? 'Group A' : 'Group B');
+        if (!byGroup.has(g)) byGroup.set(g, []);
+        byGroup.get(g)!.push(tid);
+      });
+      for (const [gName, gTeams] of Array.from(byGroup.entries()).sort((x, y) =>
+        x[0].localeCompare(y[0])
+      )) {
+        for (let i = 0; i < gTeams.length; i++) {
+          for (let j = i + 1; j < gTeams.length; j++) {
+            fixtures.push({ a: gTeams[i], b: gTeams[j], stage: 'group', groupName: gName });
+          }
+        }
       }
     } else {
       for (let i = 0; i < d.teamIds.length; i++) {
         for (let j = i + 1; j < d.teamIds.length; j++) {
-          pairs.push([d.teamIds[i], d.teamIds[j]]);
+          fixtures.push({ a: d.teamIds[i], b: d.teamIds[j], stage: 'league', groupName: '' });
         }
       }
     }
 
-    pairs.forEach(([tAId, tBId], idx) => {
-      const teamA = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(tAId) as any;
-      const teamB = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(tBId) as any;
+    fixtures.forEach((fx, idx) => {
+      const teamA = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(fx.a) as any;
+      const teamB = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(fx.b) as any;
       if (!teamA || !teamB) return;
 
       const mId = `match_${crypto.randomUUID().slice(0, 10)}`;
       const mDate = new Date(Date.parse(d.startDate) + idx * 86400000)
         .toISOString()
         .slice(0, 10);
-      const isFinalMatch = idx === pairs.length - 1 ? 1 : 0;
+      const isFinalMatch = d.teamIds.length === 2 && idx === fixtures.length - 1 ? 1 : 0;
+      const prefix = fx.groupName ? `${fx.groupName} • ` : '';
       db.prepare(
-        `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, compulsory_chase, team_a_id, team_b_id, venue, match_date, match_time, status, current_innings, is_final, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '04:00 PM', 'upcoming', 1, ?, ?)`
+        `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, compulsory_chase, stage, group_name, team_a_id, team_b_id, team_a_label, team_b_label, venue, match_date, match_time, status, current_innings, is_final, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '04:00 PM', 'upcoming', 1, ?, ?)`
       ).run(
         mId,
         req.user!.userId,
         req.user!.userId,
         id,
         matchNum,
-        `${teamA.name} vs ${teamB.name}, Match ${matchNum}`,
+        `${prefix}${teamA.name} vs ${teamB.name}`,
         d.format,
         resolvedMatchType,
         d.oversPerInnings,
         d.compulsoryChase ? 1 : 0,
+        fx.stage,
+        fx.groupName,
         teamA.id,
         teamB.id,
+        teamA.name,
+        teamB.name,
         d.venue,
         mDate,
         isFinalMatch,
         now
       );
-      copySquad(mId, teamA.id);
-      copySquad(mId, teamB.id);
+      copyTeamToMatchSquadForTour(mId, teamA.id);
+      copyTeamToMatchSquadForTour(mId, teamB.id);
       matchNum += 1;
     });
   }
 
   res.status(201).json(computeTournamentDetails(id));
+});
+
+const scheduleTournamentMatchSchema = z.object({
+  stage: z.enum(['league', 'group', 'quarterfinal', 'semifinal', 'final']).default('league'),
+  groupName: z.string().max(40).default(''),
+  teamAId: z.string().default(''),
+  teamBId: z.string().default(''),
+  teamALabel: z.string().max(50).default('TBC'),
+  teamBLabel: z.string().max(50).default('TBC'),
+  matchDate: z.string().default(() => new Date().toISOString().slice(0, 10)),
+  matchTime: z.string().max(25).default('04:00 PM'),
+  venue: z.string().max(120).optional(),
+  title: z.string().max(120).optional(),
+});
+
+// Host-only: schedule group/league match OR TBC knockout (Quarterfinal/Semifinal/Final) inheriting tournament format & overs
+tournamentsRouter.post('/:id/matches', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = String(req.params.id);
+  const t = db.prepare(`SELECT * FROM tournaments WHERE id = ?`).get(id) as any;
+  if (!t) {
+    res.status(404).json({ error: 'Tournament not found' });
+    return;
+  }
+  if (t.host_id !== req.user!.userId) {
+    res.status(403).json({ error: 'Only the tournament host can schedule matches' });
+    return;
+  }
+  const parsed = scheduleTournamentMatchSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid match schedule' });
+    return;
+  }
+  const d = parsed.data;
+  if (d.teamAId && d.teamBId && d.teamAId === d.teamBId) {
+    res.status(400).json({ error: 'Team A and Team B must be different' });
+    return;
+  }
+  const teamA = d.teamAId
+    ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(d.teamAId) as any)
+    : null;
+  const teamB = d.teamBId
+    ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(d.teamBId) as any)
+    : null;
+  if ((d.teamAId && !teamA) || (d.teamBId && !teamB)) {
+    res.status(404).json({ error: 'Selected team not found' });
+    return;
+  }
+
+  const existingCount =
+    ((db.prepare(`SELECT COUNT(*) as c FROM matches WHERE tournament_id = ?`).get(id) as any)?.c || 0) +
+    1;
+  const labelA = teamA ? teamA.name : d.teamALabel.trim() || 'TBC';
+  const labelB = teamB ? teamB.name : d.teamBLabel.trim() || 'TBC';
+  const stagePrefixMap: Record<string, string> = {
+    league: '',
+    group: d.groupName ? `${d.groupName}: ` : '',
+    quarterfinal: 'Quarterfinal: ',
+    semifinal: 'Semifinal: ',
+    final: 'Final: ',
+  };
+  const computedTitle =
+    d.title?.trim() || `${stagePrefixMap[d.stage] || ''}${labelA} vs ${labelB}`;
+  const mId = `match_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, compulsory_chase, stage, group_name, team_a_id, team_b_id, team_a_label, team_b_label, venue, match_date, match_time, status, current_innings, is_final, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'upcoming', 1, ?, ?)`
+  ).run(
+    mId,
+    req.user!.userId,
+    req.user!.userId,
+    id,
+    existingCount,
+    computedTitle,
+    t.format,
+    t.match_type || 'limited',
+    t.overs_per_innings,
+    t.compulsory_chase ? 1 : 0,
+    d.stage,
+    d.stage === 'group' ? d.groupName : '',
+    teamA?.id || '',
+    teamB?.id || '',
+    labelA,
+    labelB,
+    d.venue?.trim() || t.venue || 'City Cricket Ground',
+    d.matchDate,
+    d.matchTime,
+    d.stage === 'final' ? 1 : 0,
+    now
+  );
+
+  if (teamA) copyTeamToMatchSquadForTour(mId, teamA.id);
+  if (teamB) copyTeamToMatchSquadForTour(mId, teamB.id);
+
+  res.status(201).json(computeTournamentDetails(id));
+});
+
+// Host-only: update team groups in tournament
+tournamentsRouter.patch('/:id/teams', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = String(req.params.id);
+  const t = db.prepare(`SELECT * FROM tournaments WHERE id = ?`).get(id) as any;
+  if (!t) {
+    res.status(404).json({ error: 'Tournament not found' });
+    return;
+  }
+  if (t.host_id !== req.user!.userId) {
+    res.status(403).json({ error: 'Only the tournament host can organize team groups' });
+    return;
+  }
+  const teamGroups = Array.isArray(req.body?.teamGroups) ? req.body.teamGroups : [];
+  for (const tg of teamGroups) {
+    if (tg?.teamId && tg?.groupName) {
+      db.prepare(
+        `UPDATE tournament_teams SET group_name = ? WHERE tournament_id = ? AND team_id = ?`
+      ).run(String(tg.groupName).trim(), id, String(tg.teamId));
+    }
+  }
+  res.json(computeTournamentDetails(id));
+});
+
+// Host-only: delete unstarted scheduled match
+tournamentsRouter.delete('/:id/matches/:matchId', requireAuth, (req: AuthenticatedRequest, res) => {
+  const id = String(req.params.id);
+  const matchId = String(req.params.matchId);
+  const t = db.prepare(`SELECT * FROM tournaments WHERE id = ?`).get(id) as any;
+  if (!t) {
+    res.status(404).json({ error: 'Tournament not found' });
+    return;
+  }
+  if (t.host_id !== req.user!.userId) {
+    res.status(403).json({ error: 'Only the tournament host can remove scheduled matches' });
+    return;
+  }
+  const m = db
+    .prepare(`SELECT * FROM matches WHERE id = ? AND tournament_id = ?`)
+    .get(matchId, id) as any;
+  if (!m) {
+    res.status(404).json({ error: 'Match not found in this tournament' });
+    return;
+  }
+  if (m.status !== 'upcoming') {
+    res.status(400).json({ error: 'Only upcoming matches can be deleted' });
+    return;
+  }
+  db.prepare(`DELETE FROM matches WHERE id = ?`).run(matchId);
+  res.json(computeTournamentDetails(id));
 });
 
 tournamentsRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) => {

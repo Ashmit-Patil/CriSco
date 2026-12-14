@@ -283,6 +283,8 @@ matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
         matchTime: full!.match.match_time,
         seriesName: full!.match.seriesName,
         tournamentId: full!.match.tournament_id,
+        stage: full!.match.stage || 'league',
+        groupName: full!.match.group_name || '',
         resultText: full!.match.result_text,
         hostId: full!.match.host_id,
         scorerId: full!.match.scorer_id,
@@ -294,6 +296,7 @@ matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
           name: full!.teamA.name,
           shortName: full!.teamA.short_name,
           color: full!.teamA.color,
+          isTbc: Boolean(full!.teamA.isTbc),
           innings: full!.innings.find((i) => i.battingTeamId === full!.teamA.id) || null,
         },
         teamB: {
@@ -301,6 +304,7 @@ matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
           name: full!.teamB.name,
           shortName: full!.teamB.short_name,
           color: full!.teamB.color,
+          isTbc: Boolean(full!.teamB.isTbc),
           innings: full!.innings.find((i) => i.battingTeamId === full!.teamB.id) || null,
         },
       };
@@ -356,8 +360,12 @@ const createMatchSchema = z.object({
   oversPerInnings: z.number().int().min(1).max(90).default(20),
   followOnThreshold: z.number().int().min(0).max(500).default(200),
   compulsoryChase: z.boolean().default(false),
-  teamAId: z.string().min(1),
-  teamBId: z.string().min(1),
+  teamAId: z.string().default(''),
+  teamBId: z.string().default(''),
+  teamALabel: z.string().max(40).default(''),
+  teamBLabel: z.string().max(40).default(''),
+  stage: z.enum(['league', 'group', 'quarterfinal', 'semifinal', 'final']).default('league'),
+  groupName: z.string().max(40).default(''),
   venue: z.string().max(120).default('Local Cricket Ground'),
   matchDate: z.string().default(() => new Date().toISOString().slice(0, 10)),
   matchTime: z.string().default('04:00 PM'),
@@ -374,25 +382,55 @@ matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
   const d = parsed.data;
-  if (d.teamAId === d.teamBId) {
-    res.status(400).json({ error: 'Team A and Team B must be different' });
-    return;
-  }
-  const teamA = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(d.teamAId) as any;
-  const teamB = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(d.teamBId) as any;
-  if (!teamA || !teamB) {
-    res.status(404).json({ error: 'Selected teams not found' });
-    return;
-  }
-
   const now = new Date().toISOString();
   let tournamentId = d.tournamentId || null;
   const parentTour = tournamentId
     ? (db.prepare(`SELECT * FROM tournaments WHERE id = ?`).get(tournamentId) as any)
     : null;
+
+  if (tournamentId && !parentTour) {
+    res.status(404).json({ error: 'Tournament not found' });
+    return;
+  }
+  if (parentTour && parentTour.host_id !== req.user!.userId) {
+    res.status(403).json({ error: 'Only the tournament host can schedule tournament matches' });
+    return;
+  }
+
+  const teamAId = d.teamAId.trim();
+  const teamBId = d.teamBId.trim();
+
+  if (!parentTour && (!teamAId || !teamBId)) {
+    res.status(400).json({ error: 'Please select both Team A and Team B' });
+    return;
+  }
+  if (teamAId && teamBId && teamAId === teamBId) {
+    res.status(400).json({ error: 'Team A and Team B must be different' });
+    return;
+  }
+
+  const teamA = teamAId
+    ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(teamAId) as any)
+    : { id: '', name: d.teamALabel.trim() || 'TBC', short_name: 'TBC' };
+  const teamB = teamBId
+    ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(teamBId) as any)
+    : { id: '', name: d.teamBLabel.trim() || 'TBC', short_name: 'TBC' };
+
+  if ((teamAId && !teamA) || (teamBId && !teamB)) {
+    res.status(404).json({ error: 'Selected teams not found' });
+    return;
+  }
+
+  const resolvedFormat = parentTour ? parentTour.format : d.format;
   const resolvedMatchType =
-    d.format === 'pro' ? (parentTour?.match_type || d.matchType) : 'limited';
-  const resolvedCompulsoryChase = Boolean(d.compulsoryChase || parentTour?.compulsory_chase);
+    resolvedFormat === 'pro' ? (parentTour?.match_type || d.matchType) : 'limited';
+  const resolvedOvers = parentTour ? parentTour.overs_per_innings : d.oversPerInnings;
+  const resolvedCompulsoryChase = Boolean(parentTour?.compulsory_chase || d.compulsoryChase);
+  const resolvedStage = parentTour ? d.stage : 'league';
+  const resolvedGroupName =
+    parentTour && (resolvedStage === 'group' || resolvedStage === 'league')
+      ? d.groupName.trim()
+      : '';
 
   // If Multi-Match Series (matchesCount > 1), automatically create a series container
   if (!tournamentId && d.matchesCount > 1) {
@@ -405,59 +443,97 @@ matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
       tournamentId,
       req.user!.userId,
       serName,
-      d.format,
+      resolvedFormat,
       resolvedMatchType,
-      d.oversPerInnings,
+      resolvedOvers,
       d.matchDate,
       d.venue,
       resolvedCompulsoryChase ? 1 : 0,
       now
     );
 
-    db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
-      tournamentId,
-      teamA.id
-    );
-    db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
-      tournamentId,
-      teamB.id
-    );
+    if (teamA.id) {
+      db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
+        tournamentId,
+        teamA.id
+      );
+    }
+    if (teamB.id) {
+      db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
+        tournamentId,
+        teamB.id
+      );
+    }
+  } else if (parentTour) {
+    if (teamA.id) {
+      db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
+        parentTour.id,
+        teamA.id
+      );
+    }
+    if (teamB.id) {
+      db.prepare(`INSERT OR IGNORE INTO tournament_teams (tournament_id, team_id) VALUES (?, ?)`).run(
+        parentTour.id,
+        teamB.id
+      );
+    }
   }
+
+  const maxRow = tournamentId
+    ? (db.prepare(`SELECT COALESCE(MAX(match_number), 0) as maxNum FROM matches WHERE tournament_id = ?`).get(
+        tournamentId
+      ) as any)
+    : { maxNum: 0 };
+  const baseNum = Number(maxRow?.maxNum || 0);
+
+  const stageLabelMap: Record<string, string> = {
+    quarterfinal: 'Quarterfinal',
+    semifinal: 'Semifinal',
+    final: 'Final',
+  };
 
   const createdIds: string[] = [];
   for (let i = 1; i <= d.matchesCount; i++) {
     const mId = `match_${crypto.randomUUID().slice(0, 10)}`;
+    const matchNumber = baseNum + i;
+    const prefix = stageLabelMap[resolvedStage] ? `${stageLabelMap[resolvedStage]}: ` : '';
     const mTitle =
       d.matchesCount > 1
-        ? `${teamA.name} vs ${teamB.name}, Match ${i}`
-        : d.title?.trim() || `${teamA.name} vs ${teamB.name}`;
+        ? `${teamA.name} vs ${teamB.name}, Match ${matchNumber}`
+        : d.title?.trim() || `${prefix}${teamA.name} vs ${teamB.name}`;
+    const isFinalFlag = resolvedStage === 'final' || (d.isFinal && i === d.matchesCount) ? 1 : 0;
+
     db.prepare(
-      `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, follow_on_threshold, compulsory_chase, team_a_id, team_b_id, venue, match_date, match_time, umpires, streaming_url, status, current_innings, is_final, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'upcoming', 1, ?, ?)`
+      `INSERT INTO matches (id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings, follow_on_threshold, compulsory_chase, team_a_id, team_b_id, team_a_label, team_b_label, stage, group_name, venue, match_date, match_time, umpires, streaming_url, status, current_innings, is_final, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'upcoming', 1, ?, ?)`
     ).run(
       mId,
       req.user!.userId,
       req.user!.userId,
       tournamentId,
-      i,
+      matchNumber,
       mTitle,
-      d.format,
+      resolvedFormat,
       resolvedMatchType,
-      d.oversPerInnings,
+      resolvedOvers,
       d.followOnThreshold,
       resolvedCompulsoryChase ? 1 : 0,
       teamA.id,
       teamB.id,
-      d.venue,
+      teamA.id ? '' : d.teamALabel.trim() || 'TBC',
+      teamB.id ? '' : d.teamBLabel.trim() || 'TBC',
+      resolvedStage,
+      resolvedGroupName,
+      d.venue || parentTour?.venue || 'Local Cricket Ground',
       d.matchDate,
       d.matchTime,
       d.umpires || '',
       d.streamingUrl || '',
-      d.isFinal && i === d.matchesCount ? 1 : 0,
+      isFinalFlag,
       now
     );
-    copyTeamToMatchSquad(mId, teamA.id);
-    copyTeamToMatchSquad(mId, teamB.id);
+    if (teamA.id) copyTeamToMatchSquad(mId, teamA.id);
+    if (teamB.id) copyTeamToMatchSquad(mId, teamB.id);
     createdIds.push(mId);
   }
 
@@ -476,28 +552,122 @@ matchesRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) => {
     res.status(404).json({ error: 'Match not found' });
     return;
   }
-  if (match.host_id !== req.user!.userId) {
-    res.status(403).json({ error: 'Only the host can edit match schedule or overs' });
+  const {
+    oversPerInnings,
+    format,
+    matchType,
+    matchDate,
+    matchTime,
+    venue,
+    umpires,
+    streamingUrl,
+    title,
+    isFinal,
+    stage,
+    groupName,
+    teamAId,
+    teamBId,
+    teamALabel,
+    teamBLabel,
+  } = req.body;
+
+  const isHost = match.host_id === req.user!.userId;
+  const parentTour = match.tournament_id
+    ? (db.prepare(`SELECT host_id FROM tournaments WHERE id = ?`).get(match.tournament_id) as any)
+    : null;
+  const isTourHost = parentTour ? parentTour.host_id === req.user!.userId : isHost;
+
+  if (!isScorerOrHost(match, req.user!.userId) && !isTourHost) {
+    res.status(403).json({ error: 'Only host or assigned scorer can edit match settings' });
     return;
   }
 
-  const { oversPerInnings, matchDate, matchTime, venue, umpires, streamingUrl, title, isFinal } =
-    req.body;
+  const updatingTeamsOrStage =
+    teamAId !== undefined ||
+    teamBId !== undefined ||
+    stage !== undefined ||
+    groupName !== undefined;
+  if (updatingTeamsOrStage && !isHost && !isTourHost) {
+    res.status(403).json({ error: 'Only the host can assign teams or stage for this match' });
+    return;
+  }
+
+  const nextTeamAId = teamAId !== undefined ? String(teamAId) : match.team_a_id;
+  const nextTeamBId = teamBId !== undefined ? String(teamBId) : match.team_b_id;
+  if (nextTeamAId && nextTeamBId && nextTeamAId === nextTeamBId) {
+    res.status(400).json({ error: 'Team A and Team B must be different' });
+    return;
+  }
+
+  const nextTeamA = nextTeamAId
+    ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(nextTeamAId) as any)
+    : null;
+  const nextTeamB = nextTeamBId
+    ? (db.prepare(`SELECT * FROM teams WHERE id = ?`).get(nextTeamBId) as any)
+    : null;
+  if ((nextTeamAId && !nextTeamA) || (nextTeamBId && !nextTeamB)) {
+    res.status(404).json({ error: 'Selected team not found' });
+    return;
+  }
+
+  const nextFormat = format === 'gully' || format === 'pro' ? format : match.format;
+  const nextMatchType =
+    nextFormat === 'gully'
+      ? 'limited'
+      : matchType === 'test' || matchType === 'limited'
+      ? matchType
+      : match.match_type;
+  const nextStage = stage ?? match.stage ?? 'league';
+  const nextLabelA = nextTeamA ? nextTeamA.name : teamALabel ?? match.team_a_label ?? 'TBC';
+  const nextLabelB = nextTeamB ? nextTeamB.name : teamBLabel ?? match.team_b_label ?? 'TBC';
+
   db.prepare(
     `UPDATE matches SET
-      overs_per_innings = ?, match_date = ?, match_time = ?, venue = ?, umpires = ?, streaming_url = ?, title = ?, is_final = ?
+      overs_per_innings = ?, format = ?, match_type = ?, match_date = ?, match_time = ?, venue = ?,
+      umpires = ?, streaming_url = ?, title = ?, is_final = ?, stage = ?, group_name = ?,
+      team_a_id = ?, team_b_id = ?, team_a_label = ?, team_b_label = ?
      WHERE id = ?`
   ).run(
     oversPerInnings ?? match.overs_per_innings,
+    nextFormat,
+    nextMatchType,
     matchDate ?? match.match_date,
     matchTime ?? match.match_time,
     venue ?? match.venue,
     umpires ?? match.umpires,
     streamingUrl ?? match.streaming_url,
     title ?? match.title,
-    isFinal !== undefined ? (isFinal ? 1 : 0) : match.is_final,
+    isFinal !== undefined ? (isFinal ? 1 : 0) : nextStage === 'final' ? 1 : match.is_final,
+    nextStage,
+    groupName ?? match.group_name ?? '',
+    nextTeamAId,
+    nextTeamBId,
+    nextLabelA,
+    nextLabelB,
     matchId
   );
+
+  // Sync squads cleanly if TBC team was replaced on an upcoming match
+  if (match.status === 'upcoming') {
+    if (nextTeamAId && nextTeamAId !== match.team_a_id) {
+      if (match.team_a_id) {
+        db.prepare(`DELETE FROM match_squads WHERE match_id = ? AND team_id = ?`).run(
+          matchId,
+          match.team_a_id
+        );
+      }
+      copyTeamToMatchSquad(matchId, nextTeamAId);
+    }
+    if (nextTeamBId && nextTeamBId !== match.team_b_id) {
+      if (match.team_b_id) {
+        db.prepare(`DELETE FROM match_squads WHERE match_id = ? AND team_id = ?`).run(
+          matchId,
+          match.team_b_id
+        );
+      }
+      copyTeamToMatchSquad(matchId, nextTeamBId);
+    }
+  }
 
   const full = getFullMatchState(matchId);
   broadcastMatchUpdate(matchId, full);
@@ -513,6 +683,10 @@ matchesRouter.post('/:id/toss', requireAuth, (req: AuthenticatedRequest, res) =>
   }
   if (!isScorerOrHost(match, req.user!.userId)) {
     res.status(403).json({ error: 'Only host or assigned scorer can start the match' });
+    return;
+  }
+  if (!match.team_a_id || !match.team_b_id) {
+    res.status(400).json({ error: 'Assign both Team A and Team B (replace TBC) before starting the toss' });
     return;
   }
 

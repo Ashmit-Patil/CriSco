@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Alert, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { cardElevation, cleanInputStyle, Colors } from '../../src/theme/colors';
@@ -13,10 +13,17 @@ const FOLLOW_ON_PRESETS = [
   { label: '75 (1-Day)', val: '75' },
   { label: 'Any Lead', val: '1' },
 ];
+const GROUP_OPTIONS = ['Group A', 'Group B', 'Group C', 'Group D'];
 
 export default function CreateMatchScreen() {
   const { tournamentId } = useLocalSearchParams<{ tournamentId?: string }>();
   const router = useRouter();
+
+  const [tourInfo, setTourInfo] = useState<any>(null);
+  const [stage, setStage] = useState<'league' | 'group' | 'quarterfinal' | 'semifinal' | 'final'>('league');
+  const [groupName, setGroupName] = useState('Group A');
+  const [teamATbc, setTeamATbc] = useState(false);
+  const [teamBTbc, setTeamBTbc] = useState(false);
 
   const [teamAId, setTeamAId] = useState('');
   const [teamBId, setTeamBId] = useState('');
@@ -31,8 +38,30 @@ export default function CreateMatchScreen() {
   const [streamingUrl, setStreamingUrl] = useState('');
   const [isFinal, setIsFinal] = useState(false);
 
+  useEffect(() => {
+    if (!tournamentId) return;
+    apiRequest(`/api/tournaments/${tournamentId}`)
+      .then((res: any) => {
+        const tr = res.tournament;
+        setTourInfo(tr);
+        setFormat(tr.format || 'pro');
+        setMatchType(tr.match_type || 'limited');
+        setOvers(String(tr.overs_per_innings || 10));
+        setCompulsoryChase(Boolean(tr.compulsory_chase));
+        if (tr.venue && !venue) setVenue(tr.venue);
+        if (tr.schedule_mode === 'group_wise') setStage('group');
+      })
+      .catch(() => {});
+  }, [tournamentId]);
+
   const handleCreate = async () => {
-    if (!teamAId || !teamBId || teamAId === teamBId) {
+    const resolvedA = tournamentId && teamATbc ? '' : teamAId;
+    const resolvedB = tournamentId && teamBTbc ? '' : teamBId;
+    if (!tournamentId && (!resolvedA || !resolvedB)) {
+      Alert.alert('Select Teams', 'Pick two different teams.');
+      return;
+    }
+    if (resolvedA && resolvedB && resolvedA === resolvedB) {
       Alert.alert('Select Teams', 'Pick two different teams.');
       return;
     }
@@ -47,16 +76,22 @@ export default function CreateMatchScreen() {
           oversPerInnings: matchType === 'test' ? 90 : Number(overs) || 10,
           followOnThreshold: matchType === 'test' ? Number(followOnMargin) || 200 : 200,
           compulsoryChase: matchType === 'limited' ? compulsoryChase : false,
-          teamAId,
-          teamBId,
+          teamAId: resolvedA,
+          teamBId: resolvedB,
+          stage: tournamentId ? stage : 'league',
+          groupName: tournamentId && stage === 'group' ? groupName : '',
           venue: venue.trim() || 'Local Cricket Ground',
           umpires,
           streamingUrl,
           tournamentId: tournamentId || undefined,
-          isFinal,
+          isFinal: isFinal || stage === 'final',
         },
       });
-      router.replace(`/scorer/${res.matchId}`);
+      if (!resolvedA || !resolvedB) {
+        router.replace(`/tournament/${tournamentId}`);
+      } else {
+        router.replace(`/scorer/${res.matchId}`);
+      }
     } catch (err: any) {
       Alert.alert('Error', err.message || 'Could not create match');
     }
@@ -66,61 +101,118 @@ export default function CreateMatchScreen() {
     <ScrollView style={{ flex: 1, backgroundColor: Colors.cbBg }} contentContainerStyle={styles.container}>
       <View style={styles.centerColumn}>
         <View style={styles.card}>
-          <Text style={styles.title}>Match Setup</Text>
-          <Text style={styles.sub}>Choose format, overs, and both squads to begin toss.</Text>
+          <Text style={styles.title}>{tournamentId ? 'Schedule Tournament Match' : 'Match Setup'}</Text>
+          <Text style={styles.sub}>
+            {tournamentId
+              ? 'Format and overs are inherited automatically from tournament rules.'
+              : 'Choose format, overs, and both squads to begin toss.'}
+          </Text>
 
-          <Text style={styles.label}>Scoring Mode</Text>
-          <View style={styles.row}>
-            <TouchableOpacity
-              style={[styles.modeBtn, format === 'pro' && styles.modeBtnActive]}
-              onPress={() => setFormat('pro')}
-            >
-              <Text style={[styles.modeTitle, format === 'pro' && { color: '#FFFFFF' }]}>Professional</Text>
-              <Text style={[styles.modeSub, format === 'pro' && { color: '#CCFBF1' }]}>
-                Outfield Wagon Wheel
+          {tournamentId && tourInfo ? (
+            <View style={styles.inheritedCard}>
+              <Text style={styles.inheritedTitle}>{tourInfo.name}</Text>
+              <Text style={styles.inheritedSub}>
+                {tourInfo.format?.toUpperCase()} •{' '}
+                {tourInfo.match_type === 'test' ? 'Test (2 Inn/Side)' : `${tourInfo.overs_per_innings} Overs`}
+                {tourInfo.compulsory_chase ? ' • Compulsory Chase' : ''}
               </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.modeBtn, format === 'gully' && styles.modeBtnActive]}
-              onPress={() => {
-                setFormat('gully');
-                setMatchType('limited');
-              }}
-            >
-              <Text style={[styles.modeTitle, format === 'gully' && { color: '#FFFFFF' }]}>Gully / Turf</Text>
-              <Text style={[styles.modeSub, format === 'gully' && { color: '#CCFBF1' }]}>
-                Quick Tap Scoring
-              </Text>
-            </TouchableOpacity>
-          </View>
-
-          {format === 'pro' && (
+            </View>
+          ) : (
             <>
-              <Text style={styles.label}>Match Structure</Text>
+              <Text style={styles.label}>Scoring Mode</Text>
               <View style={styles.row}>
                 <TouchableOpacity
-                  style={[styles.modeBtn, matchType === 'limited' && styles.modeBtnActive]}
-                  onPress={() => setMatchType('limited')}
+                  style={[styles.modeBtn, format === 'pro' && styles.modeBtnActive]}
+                  onPress={() => setFormat('pro')}
                 >
-                  <Text style={[styles.modeTitle, matchType === 'limited' && { color: '#FFFFFF' }]}>
-                    Limited Overs
-                  </Text>
-                  <Text style={[styles.modeSub, matchType === 'limited' && { color: '#CCFBF1' }]}>
-                    1 Innings / Side + Super Over
+                  <Text style={[styles.modeTitle, format === 'pro' && { color: '#FFFFFF' }]}>Professional</Text>
+                  <Text style={[styles.modeSub, format === 'pro' && { color: '#CCFBF1' }]}>
+                    Outfield Wagon Wheel
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
-                  style={[styles.modeBtn, matchType === 'test' && styles.modeBtnActive]}
-                  onPress={() => setMatchType('test')}
+                  style={[styles.modeBtn, format === 'gully' && styles.modeBtnActive]}
+                  onPress={() => {
+                    setFormat('gully');
+                    setMatchType('limited');
+                  }}
                 >
-                  <Text style={[styles.modeTitle, matchType === 'test' && { color: '#FFFFFF' }]}>
-                    Test Match
-                  </Text>
-                  <Text style={[styles.modeSub, matchType === 'test' && { color: '#CCFBF1' }]}>
-                    2 Innings / Side + Follow-On
+                  <Text style={[styles.modeTitle, format === 'gully' && { color: '#FFFFFF' }]}>Gully / Turf</Text>
+                  <Text style={[styles.modeSub, format === 'gully' && { color: '#CCFBF1' }]}>
+                    Quick Tap Scoring
                   </Text>
                 </TouchableOpacity>
               </View>
+
+              {format === 'pro' && (
+                <>
+                  <Text style={styles.label}>Match Structure</Text>
+                  <View style={styles.row}>
+                    <TouchableOpacity
+                      style={[styles.modeBtn, matchType === 'limited' && styles.modeBtnActive]}
+                      onPress={() => setMatchType('limited')}
+                    >
+                      <Text style={[styles.modeTitle, matchType === 'limited' && { color: '#FFFFFF' }]}>
+                        Limited Overs
+                      </Text>
+                      <Text style={[styles.modeSub, matchType === 'limited' && { color: '#CCFBF1' }]}>
+                        1 Innings / Side + Super Over
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.modeBtn, matchType === 'test' && styles.modeBtnActive]}
+                      onPress={() => setMatchType('test')}
+                    >
+                      <Text style={[styles.modeTitle, matchType === 'test' && { color: '#FFFFFF' }]}>
+                        Test Match
+                      </Text>
+                      <Text style={[styles.modeSub, matchType === 'test' && { color: '#CCFBF1' }]}>
+                        2 Innings / Side + Follow-On
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+            </>
+          )}
+
+          {tournamentId && (
+            <>
+              <Text style={styles.label}>Match Stage</Text>
+              <View style={styles.presetRow}>
+                {(tourInfo?.schedule_mode === 'group_wise'
+                  ? (['group', 'quarterfinal', 'semifinal', 'final'] as const)
+                  : (['league', 'quarterfinal', 'semifinal', 'final'] as const)
+                ).map((st) => (
+                  <TouchableOpacity
+                    key={st}
+                    style={[styles.presetChip, stage === st && styles.presetChipActive]}
+                    onPress={() => setStage(st)}
+                  >
+                    <Text style={[styles.presetText, stage === st && styles.presetTextActive]}>
+                      {st.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              {tourInfo?.schedule_mode === 'group_wise' && stage === 'group' && (
+                <>
+                  <Text style={styles.label}>Group</Text>
+                  <View style={styles.presetRow}>
+                    {GROUP_OPTIONS.map((grp) => (
+                      <TouchableOpacity
+                        key={grp}
+                        style={[styles.presetChip, groupName === grp && styles.presetChipActive]}
+                        onPress={() => setGroupName(grp)}
+                      >
+                        <Text style={[styles.presetText, groupName === grp && styles.presetTextActive]}>
+                          {grp}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </>
+              )}
             </>
           )}
 
@@ -133,75 +225,93 @@ export default function CreateMatchScreen() {
             onChangeText={setTitle}
           />
 
-          {matchType === 'test' ? (
-            <>
-              <Text style={styles.label}>Follow-On Lead Requirement</Text>
-              <View style={styles.presetRow}>
-                {FOLLOW_ON_PRESETS.map((fp) => (
-                  <TouchableOpacity
-                    key={fp.val}
-                    style={[styles.presetChip, followOnMargin === fp.val && styles.presetChipActive]}
-                    onPress={() => setFollowOnMargin(fp.val)}
-                  >
-                    <Text style={[styles.presetText, followOnMargin === fp.val && styles.presetTextActive]}>
-                      {fp.label}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            </>
-          ) : (
-            <>
-              <Text style={styles.label}>Overs per Innings</Text>
-              <View style={styles.presetRow}>
-                {OVERS_PRESETS.map((ov) => (
-                  <TouchableOpacity
-                    key={ov}
-                    style={[styles.presetChip, overs === ov && styles.presetChipActive]}
-                    onPress={() => setOvers(ov)}
-                  >
-                    <Text style={[styles.presetText, overs === ov && styles.presetTextActive]}>{ov} Ov</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-              <TextInput
-                style={[styles.input, cleanInputStyle]}
-                keyboardType="numeric"
-                placeholder="Custom overs"
-                placeholderTextColor="#94A3B8"
-                value={overs}
-                onChangeText={setOvers}
-              />
-
-              <View style={styles.switchRow}>
-                <View style={{ flex: 1, marginRight: 10 }}>
-                  <Text style={styles.switchLabel}>Compulsory Chase Format</Text>
-                  <Text style={{ fontSize: 11.5, color: Colors.cbTextMuted }}>
-                    If scores tie at the end of 2nd innings, team batting first wins automatically
-                  </Text>
+          {!tournamentId && (
+            matchType === 'test' ? (
+              <>
+                <Text style={styles.label}>Follow-On Lead Requirement</Text>
+                <View style={styles.presetRow}>
+                  {FOLLOW_ON_PRESETS.map((fp) => (
+                    <TouchableOpacity
+                      key={fp.val}
+                      style={[styles.presetChip, followOnMargin === fp.val && styles.presetChipActive]}
+                      onPress={() => setFollowOnMargin(fp.val)}
+                    >
+                      <Text style={[styles.presetText, followOnMargin === fp.val && styles.presetTextActive]}>
+                        {fp.label}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
                 </View>
-                <Switch
-                  value={compulsoryChase}
-                  onValueChange={setCompulsoryChase}
-                  trackColor={{ true: Colors.cbGreen }}
+              </>
+            ) : (
+              <>
+                <Text style={styles.label}>Overs per Innings</Text>
+                <View style={styles.presetRow}>
+                  {OVERS_PRESETS.map((ov) => (
+                    <TouchableOpacity
+                      key={ov}
+                      style={[styles.presetChip, overs === ov && styles.presetChipActive]}
+                      onPress={() => setOvers(ov)}
+                    >
+                      <Text style={[styles.presetText, overs === ov && styles.presetTextActive]}>{ov} Ov</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+                <TextInput
+                  style={[styles.input, cleanInputStyle]}
+                  keyboardType="numeric"
+                  placeholder="Custom overs"
+                  placeholderTextColor="#94A3B8"
+                  value={overs}
+                  onChangeText={setOvers}
                 />
-              </View>
-            </>
+
+                <View style={styles.switchRow}>
+                  <View style={{ flex: 1, marginRight: 10 }}>
+                    <Text style={styles.switchLabel}>Compulsory Chase Format</Text>
+                    <Text style={{ fontSize: 11.5, color: Colors.cbTextMuted }}>
+                      If scores tie at the end of 2nd innings, team batting first wins automatically
+                    </Text>
+                  </View>
+                  <Switch
+                    value={compulsoryChase}
+                    onValueChange={setCompulsoryChase}
+                    trackColor={{ true: Colors.cbGreen }}
+                  />
+                </View>
+              </>
+            )
           )}
 
-          <TeamSearchAndCreate
-            label="Team A (Search or Create)"
-            multiSelect={false}
-            selectedIds={teamAId ? [teamAId] : []}
-            onSelectIds={(ids) => setTeamAId(ids[0] || '')}
-          />
+          {tournamentId && (
+            <View style={styles.switchRow}>
+              <Text style={styles.switchLabel}>Team A is TBC (Decide Later)</Text>
+              <Switch value={teamATbc} onValueChange={setTeamATbc} trackColor={{ true: Colors.cbGreen }} />
+            </View>
+          )}
+          {!(tournamentId && teamATbc) && (
+            <TeamSearchAndCreate
+              label="Team A (Search or Create)"
+              multiSelect={false}
+              selectedIds={teamAId ? [teamAId] : []}
+              onSelectIds={(ids) => setTeamAId(ids[0] || '')}
+            />
+          )}
 
-          <TeamSearchAndCreate
-            label="Team B (Search or Create)"
-            multiSelect={false}
-            selectedIds={teamBId ? [teamBId] : []}
-            onSelectIds={(ids) => setTeamBId(ids[0] || '')}
-          />
+          {tournamentId && (
+            <View style={styles.switchRow}>
+              <Text style={styles.switchLabel}>Team B is TBC (Decide Later)</Text>
+              <Switch value={teamBTbc} onValueChange={setTeamBTbc} trackColor={{ true: Colors.cbGreen }} />
+            </View>
+          )}
+          {!(tournamentId && teamBTbc) && (
+            <TeamSearchAndCreate
+              label="Team B (Search or Create)"
+              multiSelect={false}
+              selectedIds={teamBId ? [teamBId] : []}
+              onSelectIds={(ids) => setTeamBId(ids[0] || '')}
+            />
+          )}
 
           <Text style={styles.label}>Ground / Turf Venue</Text>
           <TextInput
@@ -311,4 +421,15 @@ const styles = StyleSheet.create({
   switchLabel: { fontSize: 13.5, fontWeight: '700', color: Colors.cbText },
   createBtn: { backgroundColor: Colors.cbHero, paddingVertical: 15, borderRadius: 14, alignItems: 'center', marginTop: 20 },
   createBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  inheritedCard: {
+    backgroundColor: Colors.cbGreenLight,
+    borderRadius: 12,
+    padding: 12,
+    marginTop: 8,
+    marginBottom: 4,
+    borderWidth: 1,
+    borderColor: Colors.cbGreenSoft,
+  },
+  inheritedTitle: { fontSize: 13.5, fontWeight: '800', color: Colors.cbGreenDark },
+  inheritedSub: { fontSize: 12, fontWeight: '700', color: Colors.cbText, marginTop: 2 },
 });

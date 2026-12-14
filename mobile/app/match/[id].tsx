@@ -32,21 +32,35 @@ export default function MatchCenterScreen() {
   const [scorecardInnIdx, setScorecardInnIdx] = useState(0);
   const [oversInnIdx, setOversInnIdx] = useState(0);
 
-  // Host Edit Match modal
+  // Host / Scorer Edit Match modal
   const [editOpen, setEditOpen] = useState(false);
   const [editOvers, setEditOvers] = useState('20');
+  const [editFormat, setEditFormat] = useState<'pro' | 'gully'>('pro');
+  const [editMatchType, setEditMatchType] = useState<'limited' | 'test'>('limited');
   const [editDate, setEditDate] = useState('');
   const [editTime, setEditTime] = useState('');
   const [editVenue, setEditVenue] = useState('');
+  const [tourTeams, setTourTeams] = useState<any[]>([]);
+  const [editTeamAId, setEditTeamAId] = useState('');
+  const [editTeamBId, setEditTeamBId] = useState('');
 
   const loadMatch = async () => {
     try {
       const res = await apiRequest(`/api/matches/${id}`);
       setData(res);
       setEditOvers(String(res.match.overs_per_innings));
+      setEditFormat(res.match.format || 'pro');
+      setEditMatchType(res.match.match_type || 'limited');
       setEditDate(res.match.match_date);
       setEditTime(res.match.match_time);
       setEditVenue(res.match.venue);
+      setEditTeamAId(res.teamA?.id || '');
+      setEditTeamBId(res.teamB?.id || '');
+      if (res.match.tournament_id) {
+        apiRequest(`/api/tournaments/${res.match.tournament_id}`)
+          .then((tr: any) => setTourTeams(tr.teams || []))
+          .catch(() => {});
+      }
     } catch {
       // ignore
     }
@@ -119,16 +133,33 @@ export default function MatchCenterScreen() {
 
   const momObj = (data.mvp || []).find((x: any) => x.playerKey === m.mom_player_key) || data.mvp?.[0];
 
+  const hasTbcTeam =
+    !data.teamA?.id ||
+    !data.teamB?.id ||
+    Boolean(data.teamA?.isTbc) ||
+    Boolean(data.teamB?.isTbc);
+
   const handleSaveHostEdits = async () => {
+    if (editTeamAId && editTeamBId && editTeamAId === editTeamBId) {
+      Alert.alert('Invalid Teams', 'Team A and Team B must be different.');
+      return;
+    }
     try {
+      const bodyPayload: any = {
+        oversPerInnings: Number(editOvers) || m.overs_per_innings,
+        format: editFormat,
+        matchType: editFormat === 'pro' ? editMatchType : 'limited',
+        matchDate: editDate,
+        matchTime: editTime,
+        venue: editVenue,
+      };
+      if (isHost && m.tournament_id && tourTeams.length > 0) {
+        bodyPayload.teamAId = editTeamAId;
+        bodyPayload.teamBId = editTeamBId;
+      }
       const updated = await apiRequest(`/api/matches/${id}`, {
         method: 'PATCH',
-        body: {
-          oversPerInnings: Number(editOvers) || m.overs_per_innings,
-          matchDate: editDate,
-          matchTime: editTime,
-          venue: editVenue,
-        },
+        body: bodyPayload,
       });
       setData(updated);
       setEditOpen(false);
@@ -199,12 +230,19 @@ export default function MatchCenterScreen() {
           {m.venue} • {m.match_date} {m.match_time}
         </Text>
         <View style={styles.headerActions}>
-          {isScorer && m.status !== 'completed' && (
+          {isScorer && m.status !== 'completed' && !hasTbcTeam && (
             <TouchableOpacity style={styles.scoreActionBtn} onPress={() => router.push(`/scorer/${id}`)}>
               <Text style={styles.scoreActionText}>Score Match</Text>
             </TouchableOpacity>
           )}
-          {isHost && (
+          {hasTbcTeam && (
+            <View style={[styles.hostEditBtn, { backgroundColor: '#FEF3C7' }]}>
+              <Text style={[styles.hostEditText, { color: '#92400E' }]}>
+                Teams TBC — Assign teams before scoring
+              </Text>
+            </View>
+          )}
+          {isScorer && (
             <TouchableOpacity style={styles.hostEditBtn} onPress={() => setEditOpen(true)}>
               <Text style={styles.hostEditText}>Edit Match</Text>
             </TouchableOpacity>
@@ -790,28 +828,118 @@ export default function MatchCenterScreen() {
         {tab === 'Graphs' && <CricbuzzGraphs matchData={data} />}
       </ScrollView>
 
-      {/* Host Edit Match Modal */}
+      {/* Host / Scorer Edit Match Modal */}
       <Modal visible={editOpen} transparent animationType="fade">
         <View style={styles.modalOverlay}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Edit Match Schedule & Overs</Text>
-            <Text style={styles.modalLabel}>Overs per Innings</Text>
-            <TextInput style={styles.modalInput} keyboardType="numeric" value={editOvers} onChangeText={setEditOvers} />
-            <Text style={styles.modalLabel}>Date</Text>
-            <TextInput style={styles.modalInput} value={editDate} onChangeText={setEditDate} />
-            <Text style={styles.modalLabel}>Time</Text>
-            <TextInput style={styles.modalInput} value={editTime} onChangeText={setEditTime} />
-            <Text style={styles.modalLabel}>Venue</Text>
-            <TextInput style={styles.modalInput} value={editVenue} onChangeText={setEditVenue} />
-            <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
-              <TouchableOpacity style={styles.cancelBtn} onPress={() => setEditOpen(false)}>
-                <Text style={{ fontWeight: '700' }}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.saveBtn} onPress={handleSaveHostEdits}>
-                <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Save Changes</Text>
-              </TouchableOpacity>
+          <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: 'center' }}>
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>Edit Match Settings</Text>
+
+              {isHost && m.tournament_id && tourTeams.length > 0 && (
+                <>
+                  <Text style={styles.modalLabel}>Team A</Text>
+                  <View style={styles.chipWrap}>
+                    <TouchableOpacity
+                      style={[styles.pickChip, editTeamAId === '' && styles.pickChipActive]}
+                      onPress={() => setEditTeamAId('')}
+                    >
+                      <Text style={[styles.pickChipText, editTeamAId === '' && styles.pickChipTextActive]}>TBC</Text>
+                    </TouchableOpacity>
+                    {tourTeams.map((tm: any) => (
+                      <TouchableOpacity
+                        key={tm.id}
+                        style={[styles.pickChip, editTeamAId === tm.id && styles.pickChipActive]}
+                        onPress={() => setEditTeamAId(tm.id)}
+                      >
+                        <Text style={[styles.pickChipText, editTeamAId === tm.id && styles.pickChipTextActive]}>
+                          {tm.short_name || tm.name}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <Text style={styles.modalLabel}>Team B</Text>
+                  <View style={styles.chipWrap}>
+                    <TouchableOpacity
+                      style={[styles.pickChip, editTeamBId === '' && styles.pickChipActive]}
+                      onPress={() => setEditTeamBId('')}
+                    >
+                      <Text style={[styles.pickChipText, editTeamBId === '' && styles.pickChipTextActive]}>TBC</Text>
+                    </TouchableOpacity>
+                    {tourTeams.map((tm: any) => (
+                      <TouchableOpacity
+                        key={tm.id}
+                        style={[styles.pickChip, editTeamBId === tm.id && styles.pickChipActive]}
+                        onPress={() => setEditTeamBId(tm.id)}
+                      >
+                        <Text style={[styles.pickChipText, editTeamBId === tm.id && styles.pickChipTextActive]}>
+                          {tm.short_name || tm.name}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </>
+              )}
+
+              <Text style={styles.modalLabel}>Format & Structure</Text>
+              <View style={styles.chipWrap}>
+                {(['pro', 'gully'] as const).map((f) => (
+                  <TouchableOpacity
+                    key={f}
+                    style={[styles.pickChip, editFormat === f && styles.pickChipActive]}
+                    onPress={() => {
+                      setEditFormat(f);
+                      if (f === 'gully') setEditMatchType('limited');
+                    }}
+                  >
+                    <Text style={[styles.pickChipText, editFormat === f && styles.pickChipTextActive]}>
+                      {f === 'pro' ? 'Professional' : 'Gully'}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+                {editFormat === 'pro' && (
+                  <>
+                    <TouchableOpacity
+                      style={[styles.pickChip, editMatchType === 'limited' && styles.pickChipActive]}
+                      onPress={() => setEditMatchType('limited')}
+                    >
+                      <Text style={[styles.pickChipText, editMatchType === 'limited' && styles.pickChipTextActive]}>
+                        Limited
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.pickChip, editMatchType === 'test' && styles.pickChipActive]}
+                      onPress={() => setEditMatchType('test')}
+                    >
+                      <Text style={[styles.pickChipText, editMatchType === 'test' && styles.pickChipTextActive]}>
+                        Test
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+
+              {editMatchType !== 'test' && (
+                <>
+                  <Text style={styles.modalLabel}>Overs per Innings</Text>
+                  <TextInput style={styles.modalInput} keyboardType="numeric" value={editOvers} onChangeText={setEditOvers} />
+                </>
+              )}
+              <Text style={styles.modalLabel}>Date</Text>
+              <TextInput style={styles.modalInput} value={editDate} onChangeText={setEditDate} />
+              <Text style={styles.modalLabel}>Time</Text>
+              <TextInput style={styles.modalInput} value={editTime} onChangeText={setEditTime} />
+              <Text style={styles.modalLabel}>Venue</Text>
+              <TextInput style={styles.modalInput} value={editVenue} onChangeText={setEditVenue} />
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+                <TouchableOpacity style={styles.cancelBtn} onPress={() => setEditOpen(false)}>
+                  <Text style={{ fontWeight: '700' }}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.saveBtn} onPress={handleSaveHostEdits}>
+                  <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Save Changes</Text>
+                </TouchableOpacity>
+              </View>
             </View>
-          </View>
+          </ScrollView>
         </View>
       </Modal>
     </View>
@@ -910,4 +1038,16 @@ const styles = StyleSheet.create({
   modalInput: { borderWidth: 1, borderColor: Colors.cbBorder, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8 },
   cancelBtn: { flex: 1, backgroundColor: '#E5E7EB', paddingVertical: 10, borderRadius: 8, alignItems: 'center' },
   saveBtn: { flex: 1, backgroundColor: Colors.cbGreen, paddingVertical: 10, borderRadius: 8, alignItems: 'center' },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 4 },
+  pickChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: Colors.cbBorder,
+    backgroundColor: Colors.cbSurface,
+  },
+  pickChipActive: { backgroundColor: Colors.cbHero, borderColor: Colors.cbHero },
+  pickChipText: { fontSize: 11.5, fontWeight: '700', color: Colors.cbTextMuted },
+  pickChipTextActive: { color: '#FFFFFF' },
 });

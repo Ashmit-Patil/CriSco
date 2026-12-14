@@ -138,6 +138,7 @@ export function initSchema(): void {
       points_draw INTEGER NOT NULL DEFAULT 1,
       points_nr INTEGER NOT NULL DEFAULT 1,
       compulsory_chase INTEGER NOT NULL DEFAULT 0,
+      schedule_mode TEXT NOT NULL DEFAULT 'round_robin' CHECK(schedule_mode IN ('round_robin','group_wise')),
       status TEXT NOT NULL DEFAULT 'ongoing' CHECK(status IN ('upcoming','ongoing','completed')),
       mot_player_key TEXT DEFAULT '',
       created_at TEXT NOT NULL,
@@ -167,8 +168,12 @@ export function initSchema(): void {
       follow_on_enforced INTEGER DEFAULT 0,
       tie_decision_pending INTEGER DEFAULT 0,
       compulsory_chase INTEGER DEFAULT 0,
-      team_a_id TEXT NOT NULL,
-      team_b_id TEXT NOT NULL,
+      stage TEXT NOT NULL DEFAULT 'league' CHECK(stage IN ('league','group','quarterfinal','semifinal','final')),
+      group_name TEXT DEFAULT '',
+      team_a_id TEXT DEFAULT '',
+      team_b_id TEXT DEFAULT '',
+      team_a_label TEXT DEFAULT 'TBC',
+      team_b_label TEXT DEFAULT 'TBC',
       toss_winner_id TEXT DEFAULT '',
       toss_decision TEXT DEFAULT '' CHECK(toss_decision IN ('','bat','bowl')),
       venue TEXT DEFAULT 'Local Cricket Ground',
@@ -189,9 +194,7 @@ export function initSchema(): void {
       is_final INTEGER DEFAULT 0,
       created_at TEXT NOT NULL,
       FOREIGN KEY (host_id) REFERENCES users(id) ON DELETE SET NULL,
-      FOREIGN KEY (scorer_id) REFERENCES users(id) ON DELETE SET NULL,
-      FOREIGN KEY (team_a_id) REFERENCES teams(id),
-      FOREIGN KEY (team_b_id) REFERENCES teams(id)
+      FOREIGN KEY (scorer_id) REFERENCES users(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS match_squads (
@@ -481,6 +484,9 @@ export function initSchema(): void {
     if (!tournColsNow.some((c) => c.name === 'match_type')) {
       db.exec(`ALTER TABLE tournaments ADD COLUMN match_type TEXT NOT NULL DEFAULT 'limited'`);
     }
+    if (!tournColsNow.some((c) => c.name === 'schedule_mode')) {
+      db.exec(`ALTER TABLE tournaments ADD COLUMN schedule_mode TEXT NOT NULL DEFAULT 'round_robin'`);
+    }
 
     const matchColsNow = db.prepare(`PRAGMA table_info(matches)`).all() as any[];
     if (!matchColsNow.some((c) => c.name === 'match_type')) {
@@ -497,6 +503,95 @@ export function initSchema(): void {
     }
     if (!matchColsNow.some((c) => c.name === 'compulsory_chase')) {
       db.exec(`ALTER TABLE matches ADD COLUMN compulsory_chase INTEGER DEFAULT 0`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'stage')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN stage TEXT NOT NULL DEFAULT 'league'`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'group_name')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN group_name TEXT DEFAULT ''`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'team_a_label')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN team_a_label TEXT DEFAULT 'TBC'`);
+    }
+    if (!matchColsNow.some((c) => c.name === 'team_b_label')) {
+      db.exec(`ALTER TABLE matches ADD COLUMN team_b_label TEXT DEFAULT 'TBC'`);
+    }
+
+    // Relax strict team FK on matches so TBC knockout matches (team_a_id='', team_b_id='') work seamlessly
+    const matchFks = db.prepare(`PRAGMA foreign_key_list(matches)`).all() as any[];
+    if (matchFks.some((fk) => fk.table === 'teams')) {
+      db.exec(`
+        PRAGMA foreign_keys = OFF;
+        BEGIN;
+        CREATE TABLE matches_tbc_migrated (
+          id TEXT PRIMARY KEY,
+          host_id TEXT,
+          scorer_id TEXT,
+          tournament_id TEXT,
+          match_number INTEGER DEFAULT 1,
+          title TEXT NOT NULL,
+          format TEXT NOT NULL DEFAULT 'pro' CHECK(format IN ('pro','gully')),
+          match_type TEXT NOT NULL DEFAULT 'limited' CHECK(match_type IN ('limited','test')),
+          overs_per_innings INTEGER NOT NULL DEFAULT 20,
+          follow_on_threshold INTEGER NOT NULL DEFAULT 200,
+          follow_on_enforced INTEGER DEFAULT 0,
+          tie_decision_pending INTEGER DEFAULT 0,
+          compulsory_chase INTEGER DEFAULT 0,
+          stage TEXT NOT NULL DEFAULT 'league' CHECK(stage IN ('league','group','quarterfinal','semifinal','final')),
+          group_name TEXT DEFAULT '',
+          team_a_id TEXT DEFAULT '',
+          team_b_id TEXT DEFAULT '',
+          team_a_label TEXT DEFAULT 'TBC',
+          team_b_label TEXT DEFAULT 'TBC',
+          toss_winner_id TEXT DEFAULT '',
+          toss_decision TEXT DEFAULT '' CHECK(toss_decision IN ('','bat','bowl')),
+          venue TEXT DEFAULT 'Local Cricket Ground',
+          match_date TEXT NOT NULL,
+          match_time TEXT NOT NULL,
+          umpires TEXT DEFAULT '',
+          third_umpire TEXT DEFAULT '',
+          referee TEXT DEFAULT '',
+          streaming_url TEXT DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'upcoming' CHECK(status IN ('upcoming','live','completed')),
+          current_innings INTEGER NOT NULL DEFAULT 1,
+          batting_first_team_id TEXT DEFAULT '',
+          winner_team_id TEXT DEFAULT '',
+          result_text TEXT DEFAULT '',
+          mom_player_key TEXT DEFAULT '',
+          best_batter_key TEXT DEFAULT '',
+          best_bowler_key TEXT DEFAULT '',
+          is_final INTEGER DEFAULT 0,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (host_id) REFERENCES users(id) ON DELETE SET NULL,
+          FOREIGN KEY (scorer_id) REFERENCES users(id) ON DELETE SET NULL
+        );
+        INSERT INTO matches_tbc_migrated (
+          id, host_id, scorer_id, tournament_id, match_number, title, format, match_type, overs_per_innings,
+          follow_on_threshold, follow_on_enforced, tie_decision_pending, compulsory_chase,
+          stage, group_name, team_a_id, team_b_id, team_a_label, team_b_label,
+          toss_winner_id, toss_decision, venue, match_date, match_time,
+          umpires, third_umpire, referee, streaming_url, status, current_innings,
+          batting_first_team_id, winner_team_id, result_text, mom_player_key,
+          best_batter_key, best_bowler_key, is_final, created_at
+        )
+        SELECT
+          id, host_id, scorer_id, tournament_id, match_number, title, format,
+          COALESCE(match_type, 'limited'), overs_per_innings,
+          COALESCE(follow_on_threshold, 200), COALESCE(follow_on_enforced, 0),
+          COALESCE(tie_decision_pending, 0), COALESCE(compulsory_chase, 0),
+          COALESCE(stage, 'league'), COALESCE(group_name, ''),
+          COALESCE(team_a_id, ''), COALESCE(team_b_id, ''),
+          COALESCE(team_a_label, 'TBC'), COALESCE(team_b_label, 'TBC'),
+          toss_winner_id, toss_decision, venue, match_date, match_time,
+          umpires, third_umpire, referee, streaming_url, status, current_innings,
+          batting_first_team_id, winner_team_id, result_text, mom_player_key,
+          best_batter_key, best_bowler_key, is_final, created_at
+        FROM matches;
+        DROP TABLE matches;
+        ALTER TABLE matches_tbc_migrated RENAME TO matches;
+        COMMIT;
+        PRAGMA foreign_keys = ON;
+      `);
     }
 
     const innColsNow = db.prepare(`PRAGMA table_info(match_innings_state)`).all() as any[];
