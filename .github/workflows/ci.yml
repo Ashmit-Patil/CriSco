@@ -8,7 +8,7 @@ on:
 
 jobs:
   server-check:
-    name: Server Typecheck & Build
+    name: Server Typecheck, Build & Integration Tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -23,6 +23,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - run: npm test
 
   mobile-check:
     name: Mobile Typecheck

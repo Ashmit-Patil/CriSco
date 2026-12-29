@@ -18,6 +18,7 @@ import { useAuth } from '../../src/context/AuthContext';
 import { PlayerLink, TeamLink } from '../../src/components/ClickableText';
 import { CricbuzzGraphs } from '../../src/components/CricbuzzGraphs';
 import { useResponsiveLayout } from '../../src/utils/responsive';
+import { DetailHeaderSkeleton } from '../../src/components/SkeletonLoader';
 
 type MatchTab = 'Info' | 'Live' | 'Scorecard' | 'Squads' | 'Overs' | 'Graphs';
 
@@ -99,11 +100,7 @@ export default function MatchCenterScreen() {
   }, [id]);
 
   if (!data) {
-    return (
-      <View style={styles.loaderWrap}>
-        <ActivityIndicator size="large" color={Colors.cbGreen} />
-      </View>
-    );
+    return <DetailHeaderSkeleton />;
   }
 
   const m = data.match;
@@ -212,10 +209,21 @@ export default function MatchCenterScreen() {
                 router.push('/(auth)/login');
                 return;
               }
-              const r = await apiRequest(`/api/matches/${id}/like`, {
-                method: data.isLiked ? 'DELETE' : 'POST',
+              const prevData = data;
+              const nextLiked = !data.isLiked;
+              setData({
+                ...data,
+                isLiked: nextLiked,
+                likesCount: Math.max(0, Number(data.likesCount || 0) + (nextLiked ? 1 : -1)),
               });
-              setData({ ...data, isLiked: r.isLiked, likesCount: r.likesCount });
+              try {
+                const r = await apiRequest(`/api/matches/${id}/like`, {
+                  method: data.isLiked ? 'DELETE' : 'POST',
+                });
+                setData({ ...data, isLiked: r.isLiked, likesCount: r.likesCount });
+              } catch {
+                setData(prevData);
+              }
             }}
           >
             <Ionicons

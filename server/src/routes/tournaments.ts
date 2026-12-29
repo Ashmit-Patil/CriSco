@@ -4,11 +4,23 @@ import { z } from 'zod';
 import { db } from '../db/database.js';
 import { optionalAuth, requireAuth, type AuthenticatedRequest } from '../utils/security.js';
 import { computeTournamentDetails } from '../utils/tournamentEngine.js';
+import { cacheGet, cacheInvalidatePrefix, cacheSet } from '../utils/cache.js';
 
 export const tournamentsRouter = Router();
 
-tournamentsRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
+tournamentsRouter.get('/', optionalAuth, async (req: AuthenticatedRequest, res) => {
   const userId = req.user?.userId || null;
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit || 20)));
+  const offset = (page - 1) * limit;
+  const cacheKey = `tournaments:list:${userId || 'anon'}:${page}:${limit}`;
+  const cached = await cacheGet<any>(cacheKey);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
+
+  const total = (db.prepare(`SELECT COUNT(*) as c FROM tournaments`).get() as any)?.c || 0;
   const rows = db
     .prepare(
       `SELECT t.*, u.name AS host_name,
@@ -17,24 +29,43 @@ tournamentsRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
         (SELECT COUNT(*) FROM tournament_likes tl WHERE tl.tournament_id = t.id) AS likes_count
        FROM tournaments t
        LEFT JOIN users u ON u.id = t.host_id
-       ORDER BY t.created_at DESC`
+       ORDER BY t.created_at DESC
+       LIMIT ? OFFSET ?`
     )
-    .all() as any[];
+    .all(limit, offset) as any[];
+
+  // Batch-load viewer likes in 1 query (fixes N+1)
+  const likedSet = new Set<string>();
+  if (userId && rows.length > 0) {
+    const placeholders = rows.map(() => '?').join(',');
+    const likedRows = db
+      .prepare(
+        `SELECT tournament_id FROM tournament_likes WHERE user_id = ? AND tournament_id IN (${placeholders})`
+      )
+      .all(userId, ...rows.map((r) => r.id)) as { tournament_id: string }[];
+    for (const lr of likedRows) likedSet.add(lr.tournament_id);
+  }
 
   const enriched = rows.map((r) => ({
     ...r,
-    isLiked: userId
-      ? Boolean(
-          db
-            .prepare(`SELECT 1 FROM tournament_likes WHERE tournament_id = ? AND user_id = ?`)
-            .get(r.id, userId)
-        )
-      : false,
+    isLiked: likedSet.has(r.id),
   }));
-  res.json({ tournaments: enriched });
+
+  const payload = {
+    tournaments: enriched,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      hasMore: offset + rows.length < total,
+    },
+  };
+  await cacheSet(cacheKey, payload, 15);
+  res.json(payload);
 });
 
-tournamentsRouter.post('/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
+tournamentsRouter.post('/:id/like', requireAuth, async (req: AuthenticatedRequest, res) => {
   const tid = String(req.params.id);
   const exists = db.prepare(`SELECT id FROM tournaments WHERE id = ?`).get(tid);
   if (!exists) {
@@ -47,10 +78,11 @@ tournamentsRouter.post('/:id/like', requireAuth, (req: AuthenticatedRequest, res
   const likesCount =
     (db.prepare(`SELECT COUNT(*) as c FROM tournament_likes WHERE tournament_id = ?`).get(tid) as any)
       ?.c || 0;
+  await cacheInvalidatePrefix('tournaments:');
   res.json({ isLiked: true, likesCount });
 });
 
-tournamentsRouter.delete('/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
+tournamentsRouter.delete('/:id/like', requireAuth, async (req: AuthenticatedRequest, res) => {
   const tid = String(req.params.id);
   db.prepare(`DELETE FROM tournament_likes WHERE user_id = ? AND tournament_id = ?`).run(
     req.user!.userId,
@@ -59,12 +91,20 @@ tournamentsRouter.delete('/:id/like', requireAuth, (req: AuthenticatedRequest, r
   const likesCount =
     (db.prepare(`SELECT COUNT(*) as c FROM tournament_likes WHERE tournament_id = ?`).get(tid) as any)
       ?.c || 0;
+  await cacheInvalidatePrefix('tournaments:');
   res.json({ isLiked: false, likesCount });
 });
 
-tournamentsRouter.get('/:id', optionalAuth, (req: AuthenticatedRequest, res) => {
+tournamentsRouter.get('/:id', optionalAuth, async (req: AuthenticatedRequest, res) => {
   const tid = String(req.params.id);
-  const details = computeTournamentDetails(tid);
+  const cacheKey = `tournaments:detail:${tid}`;
+  let details = await cacheGet<ReturnType<typeof computeTournamentDetails>>(cacheKey);
+  if (!details) {
+    details = computeTournamentDetails(tid);
+    if (details) {
+      await cacheSet(cacheKey, details, 15);
+    }
+  }
   if (!details) {
     res.status(404).json({ error: 'Tournament not found' });
     return;
@@ -263,6 +303,8 @@ tournamentsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 
   res.status(201).json(computeTournamentDetails(id));
+  void cacheInvalidatePrefix('tournaments:');
+  void cacheInvalidatePrefix('matches:');
 });
 
 const scheduleTournamentMatchSchema = z.object({
@@ -359,6 +401,8 @@ tournamentsRouter.post('/:id/matches', requireAuth, (req: AuthenticatedRequest, 
   if (teamB) copyTeamToMatchSquadForTour(mId, teamB.id);
 
   res.status(201).json(computeTournamentDetails(id));
+  void cacheInvalidatePrefix('tournaments:');
+  void cacheInvalidatePrefix('matches:');
 });
 
 // Host-only: update team groups in tournament
@@ -369,7 +413,7 @@ tournamentsRouter.patch('/:id/teams', requireAuth, (req: AuthenticatedRequest, r
     res.status(404).json({ error: 'Tournament not found' });
     return;
   }
-  if (t.host_id !== req.user!.userId) {
+  if (t.host_id !== req.user!.userId && req.user!.role !== 'admin') {
     res.status(403).json({ error: 'Only the tournament host can organize team groups' });
     return;
   }
@@ -381,6 +425,7 @@ tournamentsRouter.patch('/:id/teams', requireAuth, (req: AuthenticatedRequest, r
       ).run(String(tg.groupName).trim(), id, String(tg.teamId));
     }
   }
+  void cacheInvalidatePrefix('tournaments:');
   res.json(computeTournamentDetails(id));
 });
 
@@ -393,7 +438,7 @@ tournamentsRouter.delete('/:id/matches/:matchId', requireAuth, (req: Authenticat
     res.status(404).json({ error: 'Tournament not found' });
     return;
   }
-  if (t.host_id !== req.user!.userId) {
+  if (t.host_id !== req.user!.userId && req.user!.role !== 'admin') {
     res.status(403).json({ error: 'Only the tournament host can remove scheduled matches' });
     return;
   }
@@ -409,6 +454,8 @@ tournamentsRouter.delete('/:id/matches/:matchId', requireAuth, (req: Authenticat
     return;
   }
   db.prepare(`DELETE FROM matches WHERE id = ?`).run(matchId);
+  void cacheInvalidatePrefix('tournaments:');
+  void cacheInvalidatePrefix('matches:');
   res.json(computeTournamentDetails(id));
 });
 
@@ -419,7 +466,7 @@ tournamentsRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) =>
     res.status(404).json({ error: 'Tournament not found' });
     return;
   }
-  if (t.host_id !== req.user!.userId) {
+  if (t.host_id !== req.user!.userId && req.user!.role !== 'admin') {
     res.status(403).json({ error: 'Only the host can edit tournament settings' });
     return;
   }
@@ -456,5 +503,7 @@ tournamentsRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) =>
       id
     );
   }
+  void cacheInvalidatePrefix('tournaments:');
+  void cacheInvalidatePrefix('matches:');
   res.json(computeTournamentDetails(id));
 });

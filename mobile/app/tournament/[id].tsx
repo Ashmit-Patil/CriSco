@@ -18,6 +18,7 @@ import { cardElevation, Colors } from '../../src/theme/colors';
 import { apiRequest } from '../../src/services/api';
 import { useAuth } from '../../src/context/AuthContext';
 import { PlayerLink, TeamLink } from '../../src/components/ClickableText';
+import { DetailHeaderSkeleton } from '../../src/components/SkeletonLoader';
 
 type TourTab = 'Matches' | 'Point Table' | 'Stats' | 'Squads';
 type MatchStage = 'league' | 'group' | 'quarterfinal' | 'semifinal' | 'final';
@@ -133,11 +134,7 @@ export default function TournamentCenterScreen() {
   );
 
   if (!data) {
-    return (
-      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-        <ActivityIndicator size="large" color={Colors.cbGreen} />
-      </View>
-    );
+    return <DetailHeaderSkeleton />;
   }
 
   const t = data.tournament;
@@ -323,10 +320,21 @@ export default function TournamentCenterScreen() {
                 router.push('/(auth)/login');
                 return;
               }
-              const r = await apiRequest(`/api/tournaments/${id}/like`, {
-                method: data.isLiked ? 'DELETE' : 'POST',
+              const prevData = data;
+              const nextLiked = !data.isLiked;
+              setData({
+                ...data,
+                isLiked: nextLiked,
+                likesCount: Math.max(0, Number(data.likesCount || 0) + (nextLiked ? 1 : -1)),
               });
-              setData({ ...data, isLiked: r.isLiked, likesCount: r.likesCount });
+              try {
+                const r = await apiRequest(`/api/tournaments/${id}/like`, {
+                  method: data.isLiked ? 'DELETE' : 'POST',
+                });
+                setData({ ...data, isLiked: r.isLiked, likesCount: r.likesCount });
+              } catch {
+                setData(prevData);
+              }
             }}
           >
             <Ionicons

@@ -63,7 +63,8 @@
           "resizeMode": "contain",
           "backgroundColor": "#003839"
         }
-      ]
+      ],
+      "expo-image"
     ],
     "extra": {
       "router": {

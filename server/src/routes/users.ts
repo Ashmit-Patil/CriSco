@@ -8,29 +8,61 @@ import {
   type AuthenticatedRequest,
 } from '../utils/security.js';
 import { computePlayerProfile } from '../utils/tournamentEngine.js';
+import { cacheGet, cacheInvalidatePrefix, cacheSet } from '../utils/cache.js';
+import { convertImageInputToWebP } from '../utils/imageProcessor.js';
 
 export const usersRouter = Router();
 
 usersRouter.get('/search', requireAuth, (req, res) => {
   const q = String(req.query.q || '').trim();
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit || 20)));
+  const offset = (page - 1) * limit;
+
   if (!q) {
+    const total = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as any)?.c || 0;
     const rows = db
       .prepare(
-        `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location FROM users LIMIT 20`
+        `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location, role
+         FROM users LIMIT ? OFFSET ?`
       )
-      .all();
-    res.json({ users: rows });
+      .all(limit, offset);
+    res.json({
+      users: rows,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+        hasMore: offset + rows.length < total,
+      },
+    });
     return;
   }
   const likeQ = `%${q}%`;
   const emailLike = `%${normalizeEmail(q)}%`;
+  const total =
+    (
+      db
+        .prepare(`SELECT COUNT(*) as c FROM users WHERE name LIKE ? OR LOWER(email) LIKE ?`)
+        .get(likeQ, emailLike) as any
+    )?.c || 0;
   const rows = db
     .prepare(
-      `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location
-       FROM users WHERE name LIKE ? OR LOWER(email) LIKE ? LIMIT 20`
+      `SELECT id, name, email, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, location, role
+       FROM users WHERE name LIKE ? OR LOWER(email) LIKE ? LIMIT ? OFFSET ?`
     )
-    .all(likeQ, emailLike);
-  res.json({ users: rows });
+    .all(likeQ, emailLike, limit, offset);
+  res.json({
+    users: rows,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      hasMore: offset + rows.length < total,
+    },
+  });
 });
 
 usersRouter.get('/lookup', requireAuth, (req, res) => {
@@ -49,9 +81,16 @@ usersRouter.get('/lookup', requireAuth, (req, res) => {
   res.json({ found: Boolean(foundUser), user: foundUser || null });
 });
 
-usersRouter.get('/profile/:playerKey', optionalAuth, (req: AuthenticatedRequest, res) => {
+usersRouter.get('/profile/:playerKey', optionalAuth, async (req: AuthenticatedRequest, res) => {
   const playerKey = decodeURIComponent(String(req.params.playerKey));
-  const data = computePlayerProfile(playerKey);
+  const cacheKey = `profile:${playerKey}`;
+  let data = await cacheGet<ReturnType<typeof computePlayerProfile>>(cacheKey);
+  if (!data) {
+    data = computePlayerProfile(playerKey);
+    if (data) {
+      await cacheSet(cacheKey, data, 20);
+    }
+  }
   if (!data) {
     res.status(404).json({ error: 'Player profile not found' });
     return;
@@ -83,7 +122,7 @@ const updateProfileSchema = z.object({
   require_team_approval: z.boolean().optional(),
 });
 
-usersRouter.patch('/me', requireAuth, (req: AuthenticatedRequest, res) => {
+usersRouter.patch('/me', requireAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = updateProfileSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile fields' });
@@ -97,6 +136,9 @@ usersRouter.patch('/me', requireAuth, (req: AuthenticatedRequest, res) => {
     return;
   }
 
+  const nextAvatar =
+    d.avatar_url !== undefined ? await convertImageInputToWebP(d.avatar_url, 512) : cur.avatar_url;
+
   db.prepare(
     `UPDATE users SET
       name = ?, dob = ?, avatar_url = ?, batting_hand = ?, bowling_arm = ?, bowling_style = ?,
@@ -105,7 +147,7 @@ usersRouter.patch('/me', requireAuth, (req: AuthenticatedRequest, res) => {
   ).run(
     d.name ?? cur.name,
     d.dob ?? cur.dob,
-    d.avatar_url ?? cur.avatar_url,
+    nextAvatar,
     d.batting_hand ?? cur.batting_hand,
     d.bowling_arm ?? cur.bowling_arm,
     d.bowling_style ?? cur.bowling_style,
@@ -129,9 +171,10 @@ usersRouter.patch('/me', requireAuth, (req: AuthenticatedRequest, res) => {
     userId
   );
 
+  await cacheInvalidatePrefix(`profile:user:${userId}`);
   const updated = db
     .prepare(
-      `SELECT id, email, name, dob, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, gender, location, require_team_approval, created_at FROM users WHERE id = ?`
+      `SELECT id, email, name, dob, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, gender, location, require_team_approval, role, created_at FROM users WHERE id = ?`
     )
     .get(userId);
   res.json({ user: updated });

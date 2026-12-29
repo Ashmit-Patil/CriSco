@@ -16,18 +16,25 @@ import {
   type BallRow,
 } from '../utils/cricketEngine.js';
 import { computeTournamentDetails } from '../utils/tournamentEngine.js';
+import { cacheGet, cacheInvalidatePrefix, cacheSet } from '../utils/cache.js';
+import { enqueueJob } from '../utils/jobQueue.js';
 
 export type MatchBroadcastFn = (matchId: string, payload: any) => void;
 let broadcastMatchUpdate: MatchBroadcastFn = () => {};
 
 export function setMatchBroadcaster(fn: MatchBroadcastFn): void {
-  broadcastMatchUpdate = fn;
+  broadcastMatchUpdate = (matchId: string, payload: any) => {
+    void cacheInvalidatePrefix(`matches:detail:${matchId}`);
+    void cacheInvalidatePrefix('matches:list:');
+    void cacheInvalidatePrefix('tournaments:');
+    fn(matchId, payload);
+  };
 }
 
 export const matchesRouter = Router();
 
-function isScorerOrHost(match: any, userId: string): boolean {
-  return match.host_id === userId || match.scorer_id === userId;
+function isScorerOrHost(match: any, userId: string, role?: string): boolean {
+  return role === 'admin' || match.host_id === userId || match.scorer_id === userId;
 }
 
 function copyTeamToMatchSquad(matchId: string, teamId: string): void {
@@ -212,29 +219,35 @@ function finalizeMatchResult(
     `UPDATE matches SET status = 'completed', tie_decision_pending = 0, winner_team_id = ?, result_text = ?, mom_player_key = ?, best_batter_key = ?, best_bowler_key = ? WHERE id = ?`
   ).run(winnerId, resultText, momKey, bestBat, bestBowl, matchId);
 
-  // If this match is a tournament final, compute & persist Man of the Tournament
+  // Offload tournament MVP recomputation to background job queue when final completes
   if (full.match.is_final && full.match.tournament_id) {
-    const tDetails = computeTournamentDetails(full.match.tournament_id);
-    if (tDetails?.manOfTheTournament) {
-      db.prepare(`UPDATE tournaments SET status = 'completed', mot_player_key = ? WHERE id = ?`).run(
-        tDetails.manOfTheTournament.playerKey,
-        full.match.tournament_id
-      );
-    }
+    enqueueJob('tournament_awards', { tournamentId: full.match.tournament_id });
   }
+  void cacheInvalidatePrefix('matches:');
+  void cacheInvalidatePrefix('tournaments:');
 }
 
-matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
+matchesRouter.get('/', optionalAuth, async (req: AuthenticatedRequest, res) => {
   const statusFilter = req.query.status ? String(req.query.status) : '';
   const formatFilter = req.query.format ? String(req.query.format) : '';
   const scope = req.query.scope ? String(req.query.scope) : 'explore';
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit || 20)));
+  const offset = (page - 1) * limit;
   const userId = req.user?.userId || null;
 
-  let sql = `SELECT m.id FROM matches m WHERE 1=1`;
+  const cacheKey = `matches:list:${userId || 'anon'}:${scope}:${statusFilter}:${formatFilter}:${page}:${limit}`;
+  const cached = await cacheGet<any>(cacheKey);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
+
+  let whereSql = ` WHERE 1=1`;
   const params: any[] = [];
 
   if (scope === 'feed' && userId) {
-    sql += ` AND (
+    whereSql += ` AND (
       m.host_id = ?
       OR m.scorer_id = ?
       OR EXISTS (SELECT 1 FROM match_squads ms WHERE ms.match_id = m.id AND ms.player_key = ?)
@@ -245,72 +258,183 @@ matchesRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
   }
 
   if (statusFilter) {
-    sql += ` AND m.status = ?`;
+    whereSql += ` AND m.status = ?`;
     params.push(statusFilter);
   }
   if (formatFilter) {
-    sql += ` AND m.format = ?`;
+    whereSql += ` AND m.format = ?`;
     params.push(formatFilter);
   }
-  sql += ` ORDER BY CASE m.status WHEN 'live' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END, m.match_date DESC, m.created_at DESC`;
 
-  const rows = db.prepare(sql).all(...params) as { id: string }[];
-  const list = rows
-    .map((r) => getFullMatchState(r.id))
-    .filter(Boolean)
-    .map((full) => {
-      const mId = full!.match.id;
-      const likeCountRow = db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(mId) as any;
-      const isLikedRow = userId
-        ? db.prepare(`SELECT 1 FROM match_likes WHERE match_id = ? AND user_id = ?`).get(mId, userId)
-        : null;
-      const isTourLikedRow =
-        userId && full!.match.tournament_id
-          ? db
-              .prepare(`SELECT 1 FROM tournament_likes WHERE tournament_id = ? AND user_id = ?`)
-              .get(full!.match.tournament_id, userId)
-          : null;
+  const total =
+    (db.prepare(`SELECT COUNT(*) as c FROM matches m${whereSql}`).get(...params) as any)?.c || 0;
 
-      return {
-        id: mId,
-        title: full!.match.title,
-        format: full!.match.format,
-        matchType: full!.match.match_type || 'limited',
-        oversPerInnings: full!.match.overs_per_innings,
-        status: full!.match.status,
-        venue: full!.match.venue,
-        matchDate: full!.match.match_date,
-        matchTime: full!.match.match_time,
-        seriesName: full!.match.seriesName,
-        tournamentId: full!.match.tournament_id,
-        stage: full!.match.stage || 'league',
-        groupName: full!.match.group_name || '',
-        resultText: full!.match.result_text,
-        hostId: full!.match.host_id,
-        scorerId: full!.match.scorer_id,
-        isLiked: Boolean(isLikedRow),
-        isTournamentLiked: Boolean(isTourLikedRow),
-        likesCount: likeCountRow?.c || 0,
-        teamA: {
-          id: full!.teamA.id,
-          name: full!.teamA.name,
-          shortName: full!.teamA.short_name,
-          color: full!.teamA.color,
-          isTbc: Boolean(full!.teamA.isTbc),
-          innings: full!.innings.find((i) => i.battingTeamId === full!.teamA.id) || null,
-        },
-        teamB: {
-          id: full!.teamB.id,
-          name: full!.teamB.name,
-          shortName: full!.teamB.short_name,
-          color: full!.teamB.color,
-          isTbc: Boolean(full!.teamB.isTbc),
-          innings: full!.innings.find((i) => i.battingTeamId === full!.teamB.id) || null,
-        },
-      };
+  const matchRows = db
+    .prepare(
+      `SELECT m.* FROM matches m${whereSql}
+       ORDER BY CASE m.status WHEN 'live' THEN 0 WHEN 'upcoming' THEN 1 ELSE 2 END, m.match_date DESC, m.created_at DESC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset) as any[];
+
+  if (matchRows.length === 0) {
+    const emptyPayload = {
+      matches: [],
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+        hasMore: false,
+      },
+    };
+    await cacheSet(cacheKey, emptyPayload, 10);
+    res.json(emptyPayload);
+    return;
+  }
+
+  // Batched queries instead of N+1 per-match queries
+  const matchIds = matchRows.map((m) => m.id);
+  const mPlaceholders = matchIds.map(() => '?').join(',');
+
+  const teamIds = Array.from(
+    new Set(matchRows.flatMap((m) => [m.team_a_id, m.team_b_id]).filter(Boolean))
+  );
+  const teamMap = new Map<string, any>();
+  if (teamIds.length > 0) {
+    const tPh = teamIds.map(() => '?').join(',');
+    const tRows = db.prepare(`SELECT * FROM teams WHERE id IN (${tPh})`).all(...teamIds) as any[];
+    for (const t of tRows) teamMap.set(t.id, t);
+  }
+
+  const tourIds = Array.from(
+    new Set(matchRows.map((m) => m.tournament_id).filter(Boolean))
+  );
+  const tourMap = new Map<string, string>();
+  if (tourIds.length > 0) {
+    const trPh = tourIds.map(() => '?').join(',');
+    const trRows = db
+      .prepare(`SELECT id, name FROM tournaments WHERE id IN (${trPh})`)
+      .all(...tourIds) as { id: string; name: string }[];
+    for (const tr of trRows) tourMap.set(tr.id, tr.name);
+  }
+
+  // Batch innings totals directly with GROUP BY (no per-match replay needed for feed cards)
+  const inningsAggRows = db
+    .prepare(
+      `SELECT
+        mis.match_id,
+        mis.innings_number,
+        mis.batting_team_id,
+        COALESCE(SUM(b.total_runs), 0) AS total_runs,
+        COALESCE(SUM(CASE WHEN b.is_wicket = 1 THEN 1 ELSE 0 END), 0) AS wickets,
+        COALESCE(SUM(CASE WHEN b.is_legal = 1 THEN 1 ELSE 0 END), 0) AS legal_balls
+       FROM match_innings_state mis
+       LEFT JOIN balls b ON b.match_id = mis.match_id AND b.innings_number = mis.innings_number
+       WHERE mis.match_id IN (${mPlaceholders}) AND COALESCE(mis.is_super_over, 0) = 0 AND mis.innings_number < 101
+       GROUP BY mis.match_id, mis.innings_number, mis.batting_team_id
+       ORDER BY mis.innings_number ASC`
+    )
+    .all(...matchIds) as any[];
+
+  const inningsByMatchTeam = new Map<string, any>();
+  for (const row of inningsAggRows) {
+    const legal = Number(row.legal_balls || 0);
+    const overs = `${Math.floor(legal / 6)}.${legal % 6}`;
+    inningsByMatchTeam.set(`${row.match_id}:${row.batting_team_id}`, {
+      inningsNumber: row.innings_number,
+      battingTeamId: row.batting_team_id,
+      totalRuns: Number(row.total_runs || 0),
+      wickets: Number(row.wickets || 0),
+      overs,
     });
+  }
 
-  res.json({ matches: list });
+  const likesCountRows = db
+    .prepare(`SELECT match_id, COUNT(*) as c FROM match_likes WHERE match_id IN (${mPlaceholders}) GROUP BY match_id`)
+    .all(...matchIds) as { match_id: string; c: number }[];
+  const likesCountMap = new Map<string, number>();
+  for (const lr of likesCountRows) likesCountMap.set(lr.match_id, Number(lr.c || 0));
+
+  const userLikedMatches = new Set<string>();
+  const userLikedTours = new Set<string>();
+  if (userId) {
+    const mlRows = db
+      .prepare(`SELECT match_id FROM match_likes WHERE user_id = ? AND match_id IN (${mPlaceholders})`)
+      .all(userId, ...matchIds) as { match_id: string }[];
+    for (const r of mlRows) userLikedMatches.add(r.match_id);
+
+    if (tourIds.length > 0) {
+      const trPh = tourIds.map(() => '?').join(',');
+      const tlRows = db
+        .prepare(`SELECT tournament_id FROM tournament_likes WHERE user_id = ? AND tournament_id IN (${trPh})`)
+        .all(userId, ...tourIds) as { tournament_id: string }[];
+      for (const r of tlRows) userLikedTours.add(r.tournament_id);
+    }
+  }
+
+  const makeTbc = (label?: string) => ({
+    id: '',
+    name: label && label.trim() ? label.trim() : 'TBC',
+    short_name: 'TBC',
+    color: '#64748B',
+    isTbc: true,
+  });
+
+  const list = matchRows.map((m) => {
+    const teamA = (m.team_a_id ? teamMap.get(m.team_a_id) : null) || makeTbc(m.team_a_label);
+    const teamB = (m.team_b_id ? teamMap.get(m.team_b_id) : null) || makeTbc(m.team_b_label);
+    return {
+      id: m.id,
+      title: m.title,
+      format: m.format,
+      matchType: m.match_type || 'limited',
+      oversPerInnings: m.overs_per_innings,
+      status: m.status,
+      venue: m.venue,
+      matchDate: m.match_date,
+      matchTime: m.match_time,
+      seriesName: m.tournament_id ? tourMap.get(m.tournament_id) || '' : '',
+      tournamentId: m.tournament_id,
+      stage: m.stage || 'league',
+      groupName: m.group_name || '',
+      resultText: m.result_text,
+      hostId: m.host_id,
+      scorerId: m.scorer_id,
+      isLiked: userLikedMatches.has(m.id),
+      isTournamentLiked: Boolean(m.tournament_id && userLikedTours.has(m.tournament_id)),
+      likesCount: likesCountMap.get(m.id) || 0,
+      teamA: {
+        id: teamA.id,
+        name: teamA.name,
+        shortName: teamA.short_name,
+        color: teamA.color,
+        isTbc: Boolean(teamA.isTbc),
+        innings: teamA.id ? inningsByMatchTeam.get(`${m.id}:${teamA.id}`) || null : null,
+      },
+      teamB: {
+        id: teamB.id,
+        name: teamB.name,
+        shortName: teamB.short_name,
+        color: teamB.color,
+        isTbc: Boolean(teamB.isTbc),
+        innings: teamB.id ? inningsByMatchTeam.get(`${m.id}:${teamB.id}`) || null : null,
+      },
+    };
+  });
+
+  const payload = {
+    matches: list,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      hasMore: offset + list.length < total,
+    },
+  };
+  await cacheSet(cacheKey, payload, 10);
+  res.json(payload);
 });
 
 matchesRouter.post('/:id/like', requireAuth, (req: AuthenticatedRequest, res) => {
@@ -326,6 +450,7 @@ matchesRouter.post('/:id/like', requireAuth, (req: AuthenticatedRequest, res) =>
     new Date().toISOString()
   );
   const count = (db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(matchId) as any)?.c || 0;
+  void cacheInvalidatePrefix(`matches:list:`);
   res.json({ isLiked: true, likesCount: count });
 });
 
@@ -333,12 +458,20 @@ matchesRouter.delete('/:id/like', requireAuth, (req: AuthenticatedRequest, res) 
   const matchId = String(req.params.id);
   db.prepare(`DELETE FROM match_likes WHERE user_id = ? AND match_id = ?`).run(req.user!.userId, matchId);
   const count = (db.prepare(`SELECT COUNT(*) as c FROM match_likes WHERE match_id = ?`).get(matchId) as any)?.c || 0;
+  void cacheInvalidatePrefix(`matches:list:`);
   res.json({ isLiked: false, likesCount: count });
 });
 
-matchesRouter.get('/:id', optionalAuth, (req: AuthenticatedRequest, res) => {
+matchesRouter.get('/:id', optionalAuth, async (req: AuthenticatedRequest, res) => {
   const matchId = String(req.params.id);
-  const full = getFullMatchState(matchId);
+  const cacheKey = `matches:detail:${matchId}`;
+  let full = await cacheGet<ReturnType<typeof getFullMatchState>>(cacheKey);
+  if (!full) {
+    full = getFullMatchState(matchId);
+    if (full) {
+      await cacheSet(cacheKey, full, 10);
+    }
+  }
   if (!full) {
     res.status(404).json({ error: 'Match not found' });
     return;
@@ -543,6 +676,8 @@ matchesRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
     tournamentId,
     match: getFullMatchState(createdIds[0]),
   });
+  void cacheInvalidatePrefix('matches:');
+  void cacheInvalidatePrefix('tournaments:');
 });
 
 matchesRouter.patch('/:id', requireAuth, (req: AuthenticatedRequest, res) => {

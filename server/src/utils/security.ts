@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
 import type { Request, Response, NextFunction } from 'express';
 
@@ -25,14 +26,27 @@ function getJwtSecret(): string {
 }
 
 const JWT_SECRET = getJwtSecret();
+export const SESSION_COOKIE_NAME = 'crisco_session';
 
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+export async function hashPassword(password: string): Promise<string> {
+  return argon2.hash(password, {
+    type: argon2.argon2id,
+    memoryCost: 19456,
+    timeCost: 2,
+    parallelism: 1,
+  });
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  if (!storedHash) return false;
+  if (storedHash.startsWith('$argon2')) {
+    try {
+      return await argon2.verify(storedHash, password);
+    } catch {
+      return false;
+    }
+  }
+  // Backward-compatible verification for legacy scrypt hashes
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
@@ -40,6 +54,10 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   const derivedBuf = crypto.scryptSync(password, salt, 64);
   if (keyBuf.length !== derivedBuf.length) return false;
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
+}
+
+export function needsPasswordRehash(storedHash: string): boolean {
+  return !storedHash.startsWith('$argon2id$');
 }
 
 export function hashToken(value: string): string {
@@ -54,10 +72,15 @@ export interface JwtPayload {
   userId: string;
   email: string;
   name: string;
+  role?: string;
 }
 
 export function signJwt(payload: JwtPayload): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '14d', issuer: 'crisco-api' });
+  return jwt.sign(
+    { ...payload, role: payload.role || 'player' },
+    JWT_SECRET,
+    { expiresIn: '14d', issuer: 'crisco-api' }
+  );
 }
 
 export function verifyJwt(token: string): JwtPayload | null {
@@ -68,17 +91,55 @@ export function verifyJwt(token: string): JwtPayload | null {
   }
 }
 
+function isSecureRequest(req: Request): boolean {
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || xfProto === 'https' || process.env.NODE_ENV === 'production';
+}
+
+export function setAuthCookie(req: Request, res: Response, token: string): void {
+  const secure = isSecureRequest(req);
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    path: '/',
+    maxAge: 14 * 24 * 60 * 60 * 1000,
+  });
+}
+
+export function clearAuthCookie(req: Request, res: Response): void {
+  const secure = isSecureRequest(req);
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    path: '/',
+  });
+}
+
+function extractToken(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t) return t;
+  }
+  const cookieToken = (req as any).cookies?.[SESSION_COOKIE_NAME];
+  if (typeof cookieToken === 'string' && cookieToken.trim()) {
+    return cookieToken.trim();
+  }
+  return null;
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: JwtPayload;
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  const token = extractToken(req);
+  if (!token) {
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
-  const token = authHeader.slice(7).trim();
   const payload = verifyJwt(token);
   if (!payload) {
     res.status(401).json({ error: 'Invalid or expired session token' });
@@ -89,9 +150,9 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
 }
 
 export function optionalAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const payload = verifyJwt(authHeader.slice(7).trim());
+  const token = extractToken(req);
+  if (token) {
+    const payload = verifyJwt(token);
     if (payload) {
       req.user = payload;
     }

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Image,
+  Alert,
   Modal,
   RefreshControl,
   ScrollView,
@@ -23,6 +23,8 @@ import {
   ShieldEmblem,
   TrophyEmblem,
 } from '../../src/components/CriScoIcons';
+import { LazyImage } from '../../src/components/LazyImage';
+import { MatchFeedSkeleton } from '../../src/components/SkeletonLoader';
 
 export default function HomeScreen() {
   const router = useRouter();
@@ -34,70 +36,101 @@ export default function HomeScreen() {
   const [matches, setMatches] = useState<any[]>([]);
   const [featuredMatches, setFeaturedMatches] = useState<any[]>([]);
   const [filter, setFilter] = useState<'ALL' | 'live' | 'upcoming' | 'completed'>('ALL');
+  const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
-  const loadMatches = async (targetScope = scope) => {
+  const loadMatches = async (targetScope = scope, targetPage = 1, append = false) => {
     try {
       const effectiveScope = user ? targetScope : 'explore';
       const [feedRes, exploreRes] = await Promise.all([
-        apiRequest<{ matches: any[] }>(`/api/matches?scope=${effectiveScope}`),
-        effectiveScope === 'explore'
+        apiRequest<{ matches: any[]; pagination?: { hasMore: boolean } }>(
+          `/api/matches?scope=${effectiveScope}&page=${targetPage}&limit=20`
+        ),
+        effectiveScope === 'explore' || append
           ? Promise.resolve(null)
-          : apiRequest<{ matches: any[] }>('/api/matches?scope=explore'),
+          : apiRequest<{ matches: any[] }>('/api/matches?scope=explore&page=1&limit=12'),
       ]);
       const mainList = feedRes.matches || [];
-      setMatches(mainList);
-      const exploreList = exploreRes ? exploreRes.matches || [] : mainList;
-      // Prioritize live matches first, then upcoming, then completed for the top strip
-      const sortedFeatured = [...exploreList].sort((a, b) => {
-        const order = { live: 0, upcoming: 1, completed: 2 } as Record<string, number>;
-        return (order[a.status] ?? 3) - (order[b.status] ?? 3);
-      });
-      setFeaturedMatches(sortedFeatured.slice(0, 8));
+      setMatches((prev) => (append ? [...prev, ...mainList] : mainList));
+      setPage(targetPage);
+      setHasMore(Boolean(feedRes.pagination?.hasMore));
+
+      if (!append) {
+        const exploreList = exploreRes ? exploreRes.matches || [] : mainList;
+        const sortedFeatured = [...exploreList].sort((a, b) => {
+          const order = { live: 0, upcoming: 1, completed: 2 } as Record<string, number>;
+          return (order[a.status] ?? 3) - (order[b.status] ?? 3);
+        });
+        setFeaturedMatches(sortedFeatured.slice(0, 8));
+      }
     } catch {
       // ignore offline
+    } finally {
+      setInitialLoading(false);
+      setLoadingMore(false);
     }
   };
 
   useFocusEffect(
     useCallback(() => {
-      loadMatches(scope);
+      loadMatches(scope, 1, false);
     }, [scope, user?.id])
   );
 
   useEffect(() => {
-    const t = setInterval(() => loadMatches(scope), 10000);
+    const t = setInterval(() => loadMatches(scope, 1, false), 10000);
     return () => clearInterval(t);
   }, [scope, user?.id]);
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadMatches(scope);
+    await loadMatches(scope, 1, false);
     setRefreshing(false);
   };
 
+  // Optimistic UI heart toggle with automatic rollback on network failure
   const toggleLikeMatch = async (matchId: string, currentlyLiked: boolean) => {
     if (!user) {
       router.push('/(auth)/login');
       return;
     }
+    const prevMatches = matches;
+    const prevFeatured = featuredMatches;
+    const optimisticUpdater = (prev: any[]) =>
+      prev.map((m) =>
+        m.id === matchId
+          ? {
+              ...m,
+              isLiked: !currentlyLiked,
+              likesCount: Math.max(0, Number(m.likesCount || 0) + (currentlyLiked ? -1 : 1)),
+            }
+          : m
+      );
+    setMatches(optimisticUpdater);
+    setFeaturedMatches(optimisticUpdater);
+
     try {
       const res = await apiRequest<{ isLiked: boolean; likesCount: number }>(
         `/api/matches/${matchId}/like`,
         { method: currentlyLiked ? 'DELETE' : 'POST' }
       );
-      const updater = (prev: any[]) =>
+      const serverUpdater = (prev: any[]) =>
         prev.map((m) =>
           m.id === matchId ? { ...m, isLiked: res.isLiked, likesCount: res.likesCount } : m
         );
-      setMatches(updater);
-      setFeaturedMatches(updater);
+      setMatches(serverUpdater);
+      setFeaturedMatches(serverUpdater);
       if (scope === 'feed' && !res.isLiked) {
-        loadMatches('feed');
+        void loadMatches('feed', 1, false);
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      setMatches(prevMatches);
+      setFeaturedMatches(prevFeatured);
+      Alert.alert('Sync Failed', err?.message || 'Could not update match favorite.');
     }
   };
 
@@ -245,10 +278,10 @@ export default function HomeScreen() {
       <View style={[styles.heroBlock, { paddingTop: insets.top, paddingHorizontal: horizontalPadding }]}>
         <View style={[styles.topBarInner, { maxWidth: contentMaxWidth }]}>
           <View style={styles.brandGroup}>
-            <Image
+            <LazyImage
               source={require('../../assets/splash-icon.png')}
               style={styles.brandIcon}
-              resizeMode="contain"
+              contentFit="contain"
             />
             <View>
               <Text style={[styles.logoText, isCompact && { fontSize: 19 }]}>CriSco</Text>
@@ -477,9 +510,27 @@ export default function HomeScreen() {
             <Text style={styles.countBadge}>{filteredMatches.length}</Text>
           </View>
 
-          {filteredMatches.length > 0 ? (
-            <View style={numColumns === 2 ? styles.gridContainer : styles.stackContainer}>
-              {filteredMatches.map((m) => renderMatchCard(m, numColumns === 2))}
+          {initialLoading ? (
+            <MatchFeedSkeleton count={3} />
+          ) : filteredMatches.length > 0 ? (
+            <View style={{ gap: 12 }}>
+              <View style={numColumns === 2 ? styles.gridContainer : styles.stackContainer}>
+                {filteredMatches.map((m) => renderMatchCard(m, numColumns === 2))}
+              </View>
+              {hasMore && (
+                <TouchableOpacity
+                  style={styles.secondaryCta}
+                  disabled={loadingMore}
+                  onPress={() => {
+                    setLoadingMore(true);
+                    void loadMatches(scope, page + 1, true);
+                  }}
+                >
+                  <Text style={[styles.secondaryCtaText, { textAlign: 'center' }]}>
+                    {loadingMore ? 'Loading more matches...' : 'Load More Matches'}
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
           ) : (
             <View style={styles.emptyBox}>
@@ -744,6 +795,7 @@ const styles = StyleSheet.create({
     padding: 15,
     borderWidth: 1,
     borderColor: Colors.cbBorder,
+    minHeight: 158,
     ...cardElevation,
   },
   cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 7 },
@@ -753,7 +805,7 @@ const styles = StyleSheet.create({
   statusText: { fontSize: 10, fontWeight: '800', letterSpacing: 0.4 },
   heartBtn: { padding: 2 },
   matchTitle: { fontSize: 15, fontWeight: '800', color: Colors.cbText, marginBottom: 11 },
-  teamRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
+  teamRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, minHeight: 30 },
   teamLeft: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, marginRight: 8 },
   teamCrest: { width: 30, height: 30, borderRadius: 15, justifyContent: 'center', alignItems: 'center' },
   teamCrestText: { color: '#FFFFFF', fontSize: 10, fontWeight: '900' },

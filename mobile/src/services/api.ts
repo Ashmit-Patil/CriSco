@@ -22,6 +22,11 @@ export const API_BASE_URL = resolveApiBase();
 export const WS_BASE_URL = API_BASE_URL.replace(/^http/, 'ws') + '/ws';
 
 const TOKEN_KEY = 'crisco_jwt_token';
+const DEFAULT_TIMEOUT_MS = 15000;
+
+function makeIdempotencyKey(): string {
+  return `idem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export async function getToken(): Promise<string | null> {
   if (Platform.OS === 'web') {
@@ -50,25 +55,51 @@ export async function setToken(token: string | null): Promise<void> {
 
 export async function apiRequest<T = any>(
   path: string,
-  options: { method?: string; body?: any; token?: string | null } = {}
+  options: {
+    method?: string;
+    body?: any;
+    token?: string | null;
+    timeoutMs?: number;
+    idempotencyKey?: string | false;
+  } = {}
 ): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
   const token = options.token !== undefined ? options.token : await getToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Client-Platform': Platform.OS,
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+  if (method === 'POST' && options.idempotencyKey !== false) {
+    headers['Idempotency-Key'] = options.idempotencyKey || makeIdempotencyKey();
   }
-  return data as T;
+
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(`${API_BASE_URL}${path}`, {
+      method,
+      headers,
+      credentials: 'include',
+      signal: controller.signal,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data as T;
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out. Please check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }

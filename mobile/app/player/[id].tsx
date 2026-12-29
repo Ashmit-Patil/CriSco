@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from 'react';
-import { ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Alert, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { cardElevation, Colors } from '../../src/theme/colors';
@@ -7,6 +7,8 @@ import { apiRequest } from '../../src/services/api';
 import { useAuth } from '../../src/context/AuthContext';
 import { ConnectionsModal } from '../../src/components/ConnectionsModal';
 import { useResponsiveLayout } from '../../src/utils/responsive';
+import { DetailHeaderSkeleton } from '../../src/components/SkeletonLoader';
+import { LazyImage } from '../../src/components/LazyImage';
 
 export default function PlayerProfileScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -33,29 +35,42 @@ export default function PlayerProfileScreen() {
   );
 
   if (!data) {
-    return (
-      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-        <ActivityIndicator size="large" color={Colors.cbGreen} />
-      </View>
-    );
+    return <DetailHeaderSkeleton />;
   }
 
   const p = data.profile;
   const st = data.careerStats;
   const tr = data.trophies;
 
+  // Optimistic follow/unfollow with rollback on error
   const toggleFollow = async () => {
     if (!user) {
       router.push('/(auth)/login');
       return;
     }
     if (!p.userId) return;
+    const prevData = data;
+    const wasFollowing = Boolean(data.isFollowing);
+    setData({
+      ...data,
+      isFollowing: !wasFollowing,
+      connections: data.connections
+        ? {
+            ...data.connections,
+            followersCount: Math.max(
+              0,
+              Number(data.connections.followersCount || 0) + (wasFollowing ? -1 : 1)
+            ),
+          }
+        : data.connections,
+    });
     try {
       await apiRequest(`/api/users/${p.userId}/follow`, {
-        method: data.isFollowing ? 'DELETE' : 'POST',
+        method: wasFollowing ? 'DELETE' : 'POST',
       });
-      load();
+      void load();
     } catch (err: any) {
+      setData(prevData);
       Alert.alert('Error', err.message);
     }
   };
@@ -68,9 +83,13 @@ export default function PlayerProfileScreen() {
       <View style={[styles.centerColumn, { maxWidth: contentMaxWidth }]}>
         {/* Player Hero Card */}
         <View style={styles.heroCard}>
-          <View style={styles.avatarCircle}>
-            <Text style={styles.avatarText}>{p.formattedName.replace('#', '').slice(0, 2).toUpperCase()}</Text>
-          </View>
+          {p.avatarUrl ? (
+            <LazyImage source={p.avatarUrl} style={styles.avatarCircle} />
+          ) : (
+            <View style={styles.avatarCircle}>
+              <Text style={styles.avatarText}>{p.formattedName.replace('#', '').slice(0, 2).toUpperCase()}</Text>
+            </View>
+          )}
           <View style={{ flex: 1 }}>
             <Text style={styles.name}>{p.formattedName}</Text>
             <Text style={styles.meta}>

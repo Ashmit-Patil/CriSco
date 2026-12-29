@@ -9,6 +9,8 @@ import {
   type AuthenticatedRequest,
 } from '../utils/security.js';
 import { getFullMatchState } from '../utils/cricketEngine.js';
+import { cacheGet, cacheInvalidatePrefix, cacheSet } from '../utils/cache.js';
+import { convertImageInputToWebP } from '../utils/imageProcessor.js';
 
 export const teamsRouter = Router();
 
@@ -45,23 +47,46 @@ function canManageTeam(teamId: string, userId: string): boolean {
   return Boolean(matchRole);
 }
 
-teamsRouter.get('/', optionalAuth, (req: AuthenticatedRequest, res) => {
+teamsRouter.get('/', optionalAuth, async (req: AuthenticatedRequest, res) => {
   const q = String(req.query.q || '').trim();
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit || 40)));
+  const offset = (page - 1) * limit;
+  const viewerId = req.user?.userId || null;
+  const cacheKey = `teams:list:${viewerId || 'anon'}:${q}:${page}:${limit}`;
+  const cached = await cacheGet<any>(cacheKey);
+  if (cached) {
+    res.json(cached);
+    return;
+  }
+
   const baseSelect = `
     SELECT t.*,
       (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id = t.id) AS member_count,
       (SELECT tm.display_name FROM team_members tm WHERE tm.team_id = t.id AND tm.is_captain = 1 LIMIT 1) AS captain_name
     FROM teams t
   `;
-  const rows = q
-    ? (db
-        .prepare(
-          `${baseSelect} WHERE t.name LIKE ? OR t.short_name LIKE ? OR t.city LIKE ? ORDER BY t.created_at DESC`
-        )
-        .all(`%${q}%`, `%${q}%`, `%${q}%`) as any[])
-    : (db.prepare(`${baseSelect} ORDER BY t.created_at DESC`).all() as any[]);
-  const viewerId = req.user?.userId || null;
-  res.json({ teams: rows.map((t) => sanitizeTeamForViewer(t, viewerId)) });
+  const whereClause = q ? ` WHERE t.name LIKE ? OR t.short_name LIKE ? OR t.city LIKE ?` : '';
+  const whereParams = q ? [`%${q}%`, `%${q}%`, `%${q}%`] : [];
+
+  const total =
+    (db.prepare(`SELECT COUNT(*) as c FROM teams t${whereClause}`).get(...whereParams) as any)?.c || 0;
+  const rows = db
+    .prepare(`${baseSelect}${whereClause} ORDER BY t.created_at DESC LIMIT ? OFFSET ?`)
+    .all(...whereParams, limit, offset) as any[];
+
+  const payload = {
+    teams: rows.map((t) => sanitizeTeamForViewer(t, viewerId)),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      hasMore: offset + rows.length < total,
+    },
+  };
+  await cacheSet(cacheKey, payload, 15);
+  res.json(payload);
 });
 
 teamsRouter.get('/lookup/:inviteCode', optionalAuth, (req, res) => {
@@ -96,13 +121,14 @@ const createTeamSchema = z.object({
   captain_name: z.string().optional(),
 });
 
-teamsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
+teamsRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
   const parsed = createTeamSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid team details' });
     return;
   }
   const d = parsed.data;
+  const webpLogo = d.logo_url ? await convertImageInputToWebP(d.logo_url, 512) : '';
   const id = `t_${crypto.randomUUID().slice(0, 10)}`;
   const shortName =
     d.short_name?.toUpperCase() ||
@@ -123,7 +149,7 @@ teamsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
     id,
     d.name.trim(),
     shortName,
-    d.logo_url || '',
+    webpLogo,
     d.color || '#009270',
     '',
     req.user!.userId,
@@ -189,6 +215,7 @@ teamsRouter.post('/', requireAuth, (req: AuthenticatedRequest, res) => {
   }
 
   db.prepare(`UPDATE teams SET captain_key = ? WHERE id = ?`).run(captainKey, id);
+  await cacheInvalidatePrefix('teams:');
   const team = db.prepare(`SELECT * FROM teams WHERE id = ?`).get(id);
   res.status(201).json({ team });
 });

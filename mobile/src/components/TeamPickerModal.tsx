@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { cardElevation, cleanInputStyle, Colors } from '../theme/colors';
 import { apiRequest } from '../services/api';
 import { buildTeamInviteUrl, shareTeamInvite } from '../utils/inviteLinks';
+import { useDebounce } from '../hooks/useDebounce';
 
 const TEAM_COLORS = ['#009270', '#1866DB', '#6A1B9A', '#D32F2F', '#EF6C00', '#0F766E'];
 
@@ -30,6 +31,7 @@ export function TeamSearchAndCreate({
   label,
 }: TeamPickerSectionProps) {
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebounce(search, 300);
   const [teams, setTeams] = useState<any[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
   const [createdTeam, setCreatedTeam] = useState<any | null>(null);
@@ -130,8 +132,8 @@ export function TeamSearchAndCreate({
   };
 
   useEffect(() => {
-    loadTeams('');
-  }, []);
+    void loadTeams(debouncedSearch);
+  }, [debouncedSearch]);
 
   const toggleTeam = (tid: string) => {
     if (multiSelect) {
@@ -201,10 +203,7 @@ export function TeamSearchAndCreate({
           style={styles.searchInput}
           placeholder="Search any registered team by name or city..."
           value={search}
-          onChangeText={(txt) => {
-            setSearch(txt);
-            loadTeams(txt);
-          }}
+          onChangeText={setSearch}
         />
       </View>
 

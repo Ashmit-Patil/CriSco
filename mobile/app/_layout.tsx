@@ -1,10 +1,11 @@
 import React, { useEffect } from 'react';
-import { ActivityIndicator, Image, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider, useAuth } from '../src/context/AuthContext';
 import { Colors } from '../src/theme/colors';
+import { LazyImage } from '../src/components/LazyImage';
 
 function NavigationGate() {
   const { user, loading, guestMode } = useAuth();
@@ -23,10 +24,10 @@ function NavigationGate() {
   if (loading) {
     return (
       <View style={styles.splash}>
-        <Image
+        <LazyImage
           source={require('../assets/splash-icon.png')}
           style={styles.splashImg}
-          resizeMode="contain"
+          contentFit="contain"
         />
         <Text style={styles.splashTitle}>CriSco</Text>
         <ActivityIndicator color="#22E584" style={{ marginTop: 18 }} />
@@ -42,6 +43,9 @@ function NavigationGate() {
         headerTitleStyle: { fontWeight: '800', fontSize: 17 },
         headerShadowVisible: false,
         contentStyle: { backgroundColor: Colors.cbBg },
+        animation: 'slide_from_right',
+        animationDuration: 220,
+        gestureEnabled: true,
       }}
     >
       <Stack.Screen name="(tabs)" options={{ headerShown: false }} />

@@ -37,12 +37,14 @@
 
 | Layer | Technology |
 | --- | --- |
-| **Mobile & Web** | Expo SDK 58, React Native 0.88, Expo Router, TypeScript, `react-native-svg` |
-| **Backend API** | Node.js 22+, Express 5, TypeScript, Zod, `express-rate-limit`, Helmet |
-| **Real-Time** | WebSockets (`ws`) match broadcast rooms |
-| **Database** | Built-in `node:sqlite` (`WAL` mode + foreign keys) |
-| **Auth & Security** | `scrypt` password hashing, JWT (`HS256`), SVG CAPTCHA, Firebase Email Verification |
-| **Cloud & CI/CD** | Render Docker hosting, Expo EAS Builds (`.aab` & `.apk`), GitHub Actions CI |
+| **Mobile & Web** | Expo SDK 58, React Native 0.88, Expo Router (animated transitions), `expo-image` lazy WebP/disk caching, skeleton loaders, optimistic UI |
+| **Backend API** | Node.js 22+, Express 5, TypeScript, Zod, Brotli (`br`) compression, tiered `express-rate-limit`, Helmet, RBAC, Idempotency-Key |
+| **Caching & Scaling** | Redis (`ioredis` cache + WS Pub/Sub) with bounded memory fallback, background job queue, Node `cluster` & Nginx LB config (`deploy/nginx-lb.conf`) |
+| **Real-Time** | WebSockets (`ws`) match broadcast rooms (Redis Pub/Sub horizontal scaling ready) |
+| **Database & Backups** | Built-in `node:sqlite` (`WAL` mode + safe pre-migration rollback), PostgreSQL snapshot sync, automated rolling backups (`backups/`) |
+| **Auth & Security** | **Argon2id** hashing (auto-upgrading legacy `scrypt`), JWT + `HttpOnly` secure cookies, SVG CAPTCHA, RBAC, Circuit Breakers |
+| **Observability** | Structured JSON logging, OpenTelemetry (`traceparent`), API timeouts, `GET /metrics` & `GET /health` p95 latency tracking |
+| **Cloud & CI/CD** | Render Docker hosting, Expo EAS Builds (`.aab` & `.apk`), GitHub Actions CI + integration tests + smoke-check rollback |
 
 ---
 

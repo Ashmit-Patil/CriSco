@@ -1,0 +1,42 @@
+name: Post-Deploy Smoke Check & Automated Rollback
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+jobs:
+  verify-and-rollback:
+    name: Smoke Check Production API
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci && npm run build
+      - name: Run Smoke Check Against Live Backend
+        id: smoke
+        continue-on-error: true
+        run: node dist/scripts/smokeCheck.js https://crisco-aiao.onrender.com
+
+      - name: Trigger Automated Rollback on Unhealthy Deploy
+        if: steps.smoke.outcome == 'failure' && secrets.RENDER_API_KEY != '' && secrets.RENDER_SERVICE_ID != ''
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+        run: |
+          echo "Production smoke check failed — fetching last healthy Render deploy for rollback..."
+          PREV_ID=$(curl -sf -H "Authorization: Bearer $RENDER_API_KEY" \
+            "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys?status=live&limit=2" | \
+            node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d[1]?.deploy?.id || '')")
+          if [ -n "$PREV_ID" ]; then
+            curl -sf -X POST -H "Authorization: Bearer $RENDER_API_KEY" \
+              "https://api.render.com/v1/services/$RENDER_SERVICE_ID/deploys/$PREV_ID/rollback"
+            echo "Rolled back Render service to deploy $PREV_ID"
+          fi

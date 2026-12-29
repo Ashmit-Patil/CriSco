@@ -14,6 +14,7 @@ export interface UserProfile {
   gender: string;
   location: string;
   require_team_approval: number;
+  role?: string;
 }
 
 interface AuthContextValue {
@@ -76,6 +77,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST', idempotencyKey: false });
+    } catch {
+      // ignore offline logout
+    }
     await setToken(null);
     setTokenState(null);
     setUser(null);

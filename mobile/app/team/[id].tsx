@@ -19,6 +19,7 @@ import { useAuth } from '../../src/context/AuthContext';
 import { PlayerLink } from '../../src/components/ClickableText';
 import { buildTeamInviteUrl, shareTeamInvite } from '../../src/utils/inviteLinks';
 import { useResponsiveLayout } from '../../src/utils/responsive';
+import { DetailHeaderSkeleton } from '../../src/components/SkeletonLoader';
 
 const BOWL_STYLES = ['Fast', 'Medium Fast', 'Leg Break', 'Off Break', 'Slow Left-Arm Orthodox', 'None'];
 const PLAYING_ROLES = ['Batter', 'Bowler', 'Batting Allrounder', 'Bowling Allrounder', 'WK-Batter'];
@@ -104,11 +105,7 @@ export default function TeamDetailScreen() {
   }, [email, addModalOpen]);
 
   if (!data) {
-    return (
-      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: Colors.cbBg }}>
-        <ActivityIndicator size="large" color={Colors.cbGreen} />
-      </View>
-    );
+    return <DetailHeaderSkeleton />;
   }
 
   const team = data.team;

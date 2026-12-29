@@ -1,5 +1,13 @@
 import nodemailer from 'nodemailer';
 import { deriveServerHmac } from './security.js';
+import { CircuitBreaker } from './circuitBreaker.js';
+
+const otpBreaker = new CircuitBreaker({
+  name: 'otp-gateway',
+  failureThreshold: 4,
+  resetTimeoutMs: 30_000,
+  callTimeoutMs: 9_000,
+});
 
 export type OtpChannel = 'email';
 
@@ -17,8 +25,15 @@ export interface OtpDispatchResult {
   externalOrderId?: string;
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 8000): Promise<Response> {
+  return fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 async function postJson(url: string, headers: Record<string, string>, body: unknown): Promise<Record<string, any>> {
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
     body: JSON.stringify(body),
@@ -144,7 +159,7 @@ async function tryFirebaseEmailVerification(email: string): Promise<OtpDispatchR
   const shadowPassword = `${deriveServerHmac(`fb_email:${email}`).slice(0, 28)}Aa1!`;
   const signUpUrl = `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(apiKey)}`;
 
-  let signUpRes = await fetch(signUpUrl, {
+  let signUpRes = await fetchWithTimeout(signUpUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password: shadowPassword, returnSecureToken: true }),
@@ -158,7 +173,7 @@ async function tryFirebaseEmailVerification(email: string): Promise<OtpDispatchR
 
   // Clean up any stale unverified shadow record from an earlier abandoned attempt
   if (!signUpRes.ok && errMsg === 'EMAIL_EXISTS') {
-    const signInRes = await fetch(
+    const signInRes = await fetchWithTimeout(
       `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
@@ -168,12 +183,12 @@ async function tryFirebaseEmailVerification(email: string): Promise<OtpDispatchR
     );
     const signInData = (await signInRes.json().catch(() => ({}))) as any;
     if (signInRes.ok && signInData?.idToken) {
-      await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:delete?key=${encodeURIComponent(apiKey)}`, {
+      await fetchWithTimeout(`https://identitytoolkit.googleapis.com/v1/accounts:delete?key=${encodeURIComponent(apiKey)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ idToken: signInData.idToken }),
       });
-      signUpRes = await fetch(signUpUrl, {
+      signUpRes = await fetchWithTimeout(signUpUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password: shadowPassword, returnSecureToken: true }),
@@ -186,7 +201,7 @@ async function tryFirebaseEmailVerification(email: string): Promise<OtpDispatchR
     throw new Error(`Firebase Email setup error: ${signUpData?.error?.message || signUpRes.status}`);
   }
 
-  const sendRes = await fetch(
+  const sendRes = await fetchWithTimeout(
     `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
@@ -239,11 +254,11 @@ export async function sendEmailOtpMessage(
   otp: string,
   contextLabel = 'verification'
 ): Promise<OtpDispatchResult> {
-  if (hasResendEmail()) return dispatchResendEmail(email, otp, contextLabel);
-  if (hasBrevoEmail()) return dispatchBrevoEmail(email, otp, contextLabel);
-  if (hasSmtpEmail()) return dispatchSmtpEmail(email, otp, contextLabel);
+  if (hasResendEmail()) return otpBreaker.execute(() => dispatchResendEmail(email, otp, contextLabel));
+  if (hasBrevoEmail()) return otpBreaker.execute(() => dispatchBrevoEmail(email, otp, contextLabel));
+  if (hasSmtpEmail()) return otpBreaker.execute(() => dispatchSmtpEmail(email, otp, contextLabel));
 
-  const fbEmail = await tryFirebaseEmailVerification(email);
+  const fbEmail = await otpBreaker.execute(() => tryFirebaseEmailVerification(email));
   if (fbEmail) return fbEmail;
 
   if (process.env.NODE_ENV === 'production') {

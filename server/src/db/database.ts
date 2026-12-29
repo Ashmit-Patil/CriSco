@@ -4,10 +4,13 @@ import fs from 'node:fs';
 import {
   closeRemoteDbSync,
   hasRemoteSnapshotStore,
+  listLocalBackupsForPath,
   restoreDatabaseFromRemote,
+  runLocalAutomatedBackup,
   scheduleRemoteDbSync,
   syncDatabaseToRemote,
 } from './persistence.js';
+import { logger } from '../utils/logger.js';
 
 const dataDir = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
@@ -36,8 +39,50 @@ export async function flushDbBackup(): Promise<void> {
   await syncDatabaseToRemote(db, dbPath);
 }
 
+export async function triggerAutomatedBackup(prefix = 'auto'): Promise<{
+  localBackupPath: string | null;
+  remoteSynced: boolean;
+}> {
+  const localBackupPath = runLocalAutomatedBackup(db, dbPath, prefix);
+  await syncDatabaseToRemote(db, dbPath);
+  return {
+    localBackupPath,
+    remoteSynced: hasRemoteSnapshotStore(),
+  };
+}
+
+export function listLocalBackups() {
+  return listLocalBackupsForPath(dbPath);
+}
+
 export async function closeDbPersistence(): Promise<void> {
   await closeRemoteDbSync(db, dbPath);
+}
+
+/** Wraps schema migrations with an automatic pre-migration snapshot and rollback on failure. */
+export function runSafeMigration(name: string, fn: () => void): boolean {
+  const snapshotPath = runLocalAutomatedBackup(db, dbPath, 'pre-migration');
+  try {
+    fn();
+    return true;
+  } catch (err: any) {
+    logger.error('Migration failed, rolling back SQLite transaction', {
+      migration: name,
+      snapshotPath,
+      error: err?.message || String(err),
+    });
+    try {
+      db.exec(`ROLLBACK;`);
+    } catch {
+      // ignore if no active tx
+    }
+    try {
+      db.exec(`PRAGMA foreign_keys = ON;`);
+    } catch {
+      // ignore
+    }
+    return false;
+  }
 }
 
 export function initSchema(): void {
@@ -57,8 +102,19 @@ export function initSchema(): void {
       gender TEXT DEFAULT 'Male',
       location TEXT DEFAULT 'India',
       require_team_approval INTEGER DEFAULT 0,
+      role TEXT NOT NULL DEFAULT 'player',
       is_verified INTEGER DEFAULT 1,
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      id_key TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      status_code INTEGER NOT NULL,
+      response_json TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (id_key, scope)
     );
 
     CREATE TABLE IF NOT EXISTS captchas (
@@ -597,6 +653,13 @@ export function initSchema(): void {
     const innColsNow = db.prepare(`PRAGMA table_info(match_innings_state)`).all() as any[];
     if (!innColsNow.some((c) => c.name === 'is_super_over')) {
       db.exec(`ALTER TABLE match_innings_state ADD COLUMN is_super_over INTEGER DEFAULT 0`);
+    }
+
+    const userColsNow = db.prepare(`PRAGMA table_info(users)`).all() as any[];
+    if (!userColsNow.some((c) => c.name === 'role')) {
+      runSafeMigration('add_users_role', () => {
+        db.exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'player'`);
+      });
     }
   } catch {
     db.exec(`PRAGMA foreign_keys = ON;`);

@@ -1,7 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import {
   Alert,
-  Image,
   Modal,
   ScrollView,
   StyleSheet,
@@ -20,6 +19,7 @@ import { apiRequest } from '../../src/services/api';
 import { DatePickerField } from '../../src/components/DatePickerField';
 import { CricketEmblem } from '../../src/components/CriScoIcons';
 import { ConnectionsModal } from '../../src/components/ConnectionsModal';
+import { LazyImage } from '../../src/components/LazyImage';
 
 const BOWLING_STYLES = ['Fast', 'Medium Fast', 'Leg Break', 'Off Break', 'Slow Left-Arm Orthodox', 'None'];
 const PLAYING_ROLES = ['Batter', 'Bowler', 'Batting Allrounder', 'Bowling Allrounder', 'WK-Batter'];
@@ -167,7 +167,7 @@ export default function ProfileTab() {
           <View style={styles.headerRow}>
             <TouchableOpacity onPress={pickAvatar} style={styles.avatarWrap}>
               {user.avatar_url ? (
-                <Image source={{ uri: user.avatar_url }} style={styles.avatarImg} />
+                <LazyImage source={user.avatar_url} style={styles.avatarImg} />
               ) : (
                 <View style={styles.avatarFallback}>
                   <Text style={styles.avatarInitials}>{user.name.slice(0, 2).toUpperCase()}</Text>

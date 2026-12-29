@@ -8,12 +8,15 @@ import {
   sendEmailOtpMessage,
 } from '../utils/otpDelivery.js';
 import {
+  clearAuthCookie,
   generateCaptchaChallenge,
   generateOtp,
   hashPassword,
   hashToken,
+  needsPasswordRehash,
   normalizeEmail,
   requireAuth,
+  setAuthCookie,
   signJwt,
   verifyPassword,
   type AuthenticatedRequest,
@@ -26,7 +29,7 @@ const OTP_COOLDOWN_MS = 30 * 1000;
 const MAX_OTP_ATTEMPTS = 5;
 
 const SAFE_USER_COLS =
-  'id, email, name, dob, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, gender, location, require_team_approval, created_at';
+  'id, email, name, dob, avatar_url, batting_hand, bowling_arm, bowling_style, playing_role, gender, location, require_team_approval, role, created_at';
 
 function consumeAndVerifyCaptcha(captchaId: string, captchaAnswer: string): string | null {
   const captchaRow = db.prepare(`SELECT * FROM captchas WHERE id = ?`).get(captchaId) as any;
@@ -222,7 +225,7 @@ function createAccountAndClaimSlots(
   }
 
   const user = db.prepare(`SELECT ${SAFE_USER_COLS} FROM users WHERE id = ?`).get(userId) as any;
-  const token = signJwt({ userId: user.id, email: user.email, name: user.name });
+  const token = signJwt({ userId: user.id, email: user.email, name: user.name, role: user.role || 'player' });
   return { token, user };
 }
 
@@ -300,7 +303,7 @@ authRouter.post('/signup/init', async (req, res) => {
   }
 
   const displayName = (d.username || d.name || '').trim();
-  const passwordHash = hashPassword(d.password);
+  const passwordHash = await hashPassword(d.password);
 
   try {
     const issued = await issueEmailVerification(normEmail, 'signup', {
@@ -404,6 +407,7 @@ authRouter.post('/signup/verify-otp', async (req, res) => {
 
   const { displayName, dob, passwordHash } = verified.payload;
   const session = createAccountAndClaimSlots(normEmail, displayName, dob, passwordHash);
+  setAuthCookie(req, res, session.token);
   await flushDbBackup();
   res.status(201).json(session);
 });
@@ -503,7 +507,7 @@ authRouter.post('/forgot-password/verify', async (req, res) => {
     return;
   }
 
-  const passwordHash = hashPassword(parsed.data.newPassword);
+  const passwordHash = await hashPassword(parsed.data.newPassword);
   db.prepare(`UPDATE users SET password_hash = ? WHERE LOWER(email) = LOWER(?)`).run(
     passwordHash,
     verified.row.email
@@ -518,7 +522,7 @@ const loginSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
-authRouter.post('/login', (req, res) => {
+authRouter.post('/login', async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Email ID and password are required' });
@@ -532,14 +536,36 @@ authRouter.post('/login', (req, res) => {
   const userRow = db
     .prepare(`SELECT * FROM users WHERE LOWER(email) = LOWER(?)`)
     .get(normEmail) as any;
-  if (!userRow || !verifyPassword(parsed.data.password, userRow.password_hash)) {
+  const validPass = userRow ? await verifyPassword(parsed.data.password, userRow.password_hash) : false;
+  if (!userRow || !validPass) {
     res.status(401).json({ error: 'Invalid email ID or password' });
     return;
   }
 
+  // Transparently upgrade legacy scrypt hashes to Argon2id
+  if (needsPasswordRehash(userRow.password_hash)) {
+    try {
+      const upgraded = await hashPassword(parsed.data.password);
+      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(upgraded, userRow.id);
+    } catch {
+      // non-fatal
+    }
+  }
+
   const { password_hash: _ph, ...safeUser } = userRow;
-  const token = signJwt({ userId: safeUser.id, email: safeUser.email, name: safeUser.name });
+  const token = signJwt({
+    userId: safeUser.id,
+    email: safeUser.email,
+    name: safeUser.name,
+    role: safeUser.role || 'player',
+  });
+  setAuthCookie(req, res, token);
   res.json({ token, user: safeUser });
+});
+
+authRouter.post('/logout', (req, res) => {
+  clearAuthCookie(req, res);
+  res.json({ ok: true });
 });
 
 authRouter.get('/me', requireAuth, (req: AuthenticatedRequest, res) => {

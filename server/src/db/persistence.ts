@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
+import { CircuitBreaker } from '../utils/circuitBreaker.js';
+import { logger } from '../utils/logger.js';
 
 function ensureEnvLoaded(): void {
   if (process.env.DATABASE_URL) return;
@@ -14,6 +16,15 @@ function ensureEnvLoaded(): void {
     }
   }
 }
+
+const pgBreaker = new CircuitBreaker({
+  name: 'postgres-snapshot',
+  failureThreshold: 3,
+  resetTimeoutMs: 30_000,
+  callTimeoutMs: 8_000,
+});
+
+const MAX_LOCAL_BACKUPS = 7;
 
 let pool: Pool | null = null;
 let timer: NodeJS.Timeout | null = null;
@@ -31,6 +42,8 @@ function getPool(): Pool | null {
       ssl: isLocal ? undefined : { rejectUnauthorized: false },
       max: 3,
       idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 5000,
+      query_timeout: 6000,
     });
   }
   return pool;
@@ -48,34 +61,90 @@ export async function restoreDatabaseFromRemote(dbPath: string): Promise<boolean
   if (!pg) return false;
 
   try {
-    await pg.query(`
-      CREATE TABLE IF NOT EXISTS crisco_sqlite_snapshot (
-        id INTEGER PRIMARY KEY,
-        data BYTEA NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
-    const res = await pg.query<{ data: Buffer }>(
-      `SELECT data FROM crisco_sqlite_snapshot WHERE id = 1`
-    );
-    const data = res.rows[0]?.data;
-    if (data && data.length > 0) {
-      const tmpPath = `${dbPath}.restore`;
-      fs.writeFileSync(tmpPath, data);
-      fs.renameSync(tmpPath, dbPath);
-      // Remove stale WAL/SHM files from any local artifact so restored image is authoritative
-      for (const suffix of ['-wal', '-shm']) {
-        const sidecar = `${dbPath}${suffix}`;
-        if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+    return await pgBreaker.execute(async () => {
+      await pg.query(`
+        CREATE TABLE IF NOT EXISTS crisco_sqlite_snapshot (
+          id INTEGER PRIMARY KEY,
+          data BYTEA NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      const res = await pg.query<{ data: Buffer }>(
+        `SELECT data FROM crisco_sqlite_snapshot WHERE id = 1`
+      );
+      const data = res.rows[0]?.data;
+      if (data && data.length > 0) {
+        const tmpPath = `${dbPath}.restore`;
+        fs.writeFileSync(tmpPath, data);
+        fs.renameSync(tmpPath, dbPath);
+        for (const suffix of ['-wal', '-shm']) {
+          const sidecar = `${dbPath}${suffix}`;
+          if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+        }
+        logger.info('Restored SQLite snapshot from PostgreSQL', { bytes: data.length });
+        return true;
       }
-      console.log(`[CriSco DB] Restored SQLite snapshot from PostgreSQL (${data.length} bytes).`);
-      return true;
-    }
-    console.log('[CriSco DB] Connected to PostgreSQL snapshot store (starting fresh DB).');
+      logger.info('Connected to PostgreSQL snapshot store (fresh DB)');
+      return false;
+    }, () => false);
   } catch (err: any) {
-    console.error('[CriSco DB Restore Error]', err?.message || err);
+    logger.error('PostgreSQL DB restore error', { error: err?.message || String(err) });
   }
   return false;
+}
+
+function createAtomicSnapshotBytes(db: DatabaseSync, dbPath: string): Buffer {
+  const snapPath = `${dbPath}.snap`;
+  if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath);
+  const escaped = snapPath.replace(/'/g, "''");
+  db.exec(`VACUUM INTO '${escaped}'`);
+  const bytes = fs.readFileSync(snapPath);
+  if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath);
+  return bytes;
+}
+
+/** Creates a local atomic rolling SQLite backup under <dataDir>/backups and prunes old snapshots. */
+export function runLocalAutomatedBackup(db: DatabaseSync, dbPath: string, prefix = 'auto'): string | null {
+  try {
+    if (!fs.existsSync(dbPath)) return null;
+    const backupDir = path.join(path.dirname(dbPath), 'backups');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const targetPath = path.join(backupDir, `crisco-${prefix}-${stamp}.db`);
+    const escaped = targetPath.replace(/'/g, "''");
+    db.exec(`VACUUM INTO '${escaped}'`);
+
+    const files = fs
+      .readdirSync(backupDir)
+      .filter((f) => f.startsWith(`crisco-${prefix}-`) && f.endsWith('.db'))
+      .sort();
+    while (files.length > MAX_LOCAL_BACKUPS) {
+      const oldest = files.shift();
+      if (oldest) {
+        fs.unlinkSync(path.join(backupDir, oldest));
+      }
+    }
+    return targetPath;
+  } catch (err: any) {
+    logger.warn('Local automated backup skipped', { error: err?.message || String(err) });
+    return null;
+  }
+}
+
+export function listLocalBackupsForPath(dbPath: string): { file: string; sizeBytes: number; mtime: string }[] {
+  const backupDir = path.join(path.dirname(dbPath), 'backups');
+  if (!fs.existsSync(backupDir)) return [];
+  return fs
+    .readdirSync(backupDir)
+    .filter((f) => f.endsWith('.db'))
+    .sort()
+    .reverse()
+    .map((f) => {
+      const stat = fs.statSync(path.join(backupDir, f));
+      return { file: f, sizeBytes: stat.size, mtime: stat.mtime.toISOString() };
+    });
 }
 
 /** Atomically snapshots the live SQLite database and uploads it to PostgreSQL. */
@@ -89,26 +158,24 @@ export async function syncDatabaseToRemote(db: DatabaseSync, dbPath: string): Pr
   }
 
   backupInFlight = (async () => {
-    const snapPath = `${dbPath}.snap`;
     try {
       do {
         backupQueued = false;
-        if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath);
-        const escaped = snapPath.replace(/'/g, "''");
-        db.exec(`VACUUM INTO '${escaped}'`);
-        const bytes = fs.readFileSync(snapPath);
-        if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath);
-
-        await pg.query(
-          `INSERT INTO crisco_sqlite_snapshot (id, data, updated_at)
-           VALUES (1, $1, NOW())
-           ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-          [bytes]
-        );
+        const bytes = createAtomicSnapshotBytes(db, dbPath);
+        await pgBreaker.execute(async () => {
+          await pg.query(
+            `INSERT INTO crisco_sqlite_snapshot (id, data, updated_at)
+             VALUES (1, $1, NOW())
+             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+            [bytes]
+          );
+          return true;
+        }, () => false);
       } while (backupQueued);
     } catch (err: any) {
-      console.error('[CriSco DB Sync Error]', err?.message || err);
+      logger.error('PostgreSQL DB sync error', { error: err?.message || String(err) });
     } finally {
+      const snapPath = `${dbPath}.snap`;
       if (fs.existsSync(snapPath)) {
         try {
           fs.unlinkSync(snapPath);
@@ -123,7 +190,7 @@ export async function syncDatabaseToRemote(db: DatabaseSync, dbPath: string): Pr
   return backupInFlight;
 }
 
-/** Schedules a debounced remote backup shortly after non-critical write requests. */
+/** Schedules a debounced remote backup shortly after write requests. */
 export function scheduleRemoteDbSync(db: DatabaseSync, dbPath: string): void {
   if (!hasRemoteSnapshotStore()) return;
   if (timer) clearTimeout(timer);
